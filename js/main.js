@@ -1134,7 +1134,11 @@ function saveTranscript() {
 async function startShare() {
   let stream;
   try {
-    stream = await navigator.mediaDevices.getDisplayMedia({ video: { frameRate: 15 }, audio: false });
+    // 音も一緒に取る（音楽がこもらないように、声向けの加工は切る）。音を共有しない選び方なら映像だけになる
+    stream = await navigator.mediaDevices.getDisplayMedia({
+      video: { frameRate: 15 },
+      audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false }
+    });
   } catch (e) {
     if (e && e.name !== 'NotAllowedError') toast('画面共有を始められませんでした');
     return;
@@ -1145,6 +1149,7 @@ async function startShare() {
   video.muted = true; video.playsInline = true; video.srcObject = stream;
   video.play().catch(() => {});
   S.share = { stream, track, video };
+  if (S.media) S.media.startShareAudio(stream);
   track.addEventListener('ended', () => stopShare());
   S.mesh.startShare(track, stream);
   S.room.setState(Object.assign({ sharer: S.myId }, shareLayoutPatch()));
@@ -1178,6 +1183,7 @@ function stopShare(byOther) {
   const s = S.share;
   S.share = null;
   S.mesh.stopShare();
+  if (S.media) S.media.stopShareAudio();
   s.stream.getTracks().forEach((t) => t.stop());
   if (!byOther && S.state.sharer === S.myId) S.room.setState(Object.assign({ sharer: null }, shareRestorePatch()));
   paintBar();

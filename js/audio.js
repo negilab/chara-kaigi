@@ -200,6 +200,27 @@ export class LocalMedia {
     try { this.bgm.src.disconnect(); this.bgm.g.disconnect(); } catch (e) { /* なし */ }
     this.bgm = null;
   }
+  // 画面共有の音: BGM と同じく、声の加工・口の動き・字幕を通らずに、送る音・録画の音へまぜる。
+  // 自分のスピーカーにはつながない（共有元のタブ・PC で既に鳴っているため）
+  startShareAudio(stream) {
+    this.stopShareAudio();
+    const tracks = stream ? stream.getAudioTracks() : [];
+    if (!this.ac || !tracks.length) return false;
+    try {
+      const src = this.ac.createMediaStreamSource(new MediaStream(tracks));
+      const g = this.ac.createGain();
+      src.connect(g);
+      g.connect(this.dest);
+      g.connect(this.recMix);
+      this.shareAudio = { src, g };
+      return true;
+    } catch (e) { return false; }
+  }
+  stopShareAudio() {
+    if (!this.shareAudio) return;
+    try { this.shareAudio.src.disconnect(); this.shareAudio.g.disconnect(); } catch (e) { /* なし */ }
+    this.shareAudio = null;
+  }
 
   close() {
     if (this.stream) this.stream.getTracks().forEach((t) => t.stop());
