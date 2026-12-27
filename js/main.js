@@ -9,6 +9,7 @@ import { Mesh } from './mesh.js';
 import { LocalMedia, SND_KEYS, getPref, setPref } from './audio.js';
 import { createStage, W, H, SIZE_W, SIZE_LABEL, computeLayout, cleanPos, POS_X, POS_Y } from './stage.js';
 import { initFace, detectFace } from './face.js';
+import { createDanmaku, cleanDanmaku, DM_KINDS, DM_MAX } from './danmaku.js';
 
 const params = new URLSearchParams(location.search);
 const DEBUG = params.get('debug') === '1';
@@ -43,6 +44,7 @@ const S = {
   caption: null,
   caps: new Map(),       // 人ごとの字幕（id → { text, final, color, at }）
   captionsOn: true,
+  danmaku: createDanmaku(),
   transcript: [],
   rec: null,
   share: null,           // 自分の画面共有 { stream, track, video }
@@ -438,6 +440,9 @@ function onPeerData(id, m) {
     if (r.st.mouth > 0 && r.mic) r.talkAt = now;
   } else if (m.t === 'cap') {
     onCaption(id, String(m.id || ''), String(m.text || '').slice(0, 400), !!m.final);
+  } else if (m.t === 'dm') {
+    const d = cleanDanmaku(m);
+    if (d) S.danmaku.add(d, colorOf(id));
   } else if (m.t === 'drag' && typeof m.id === 'string') {
     const q = cleanPos({ x: m.x, y: m.y });
     if (q) liveDrags.set(m.id, { x: q.x, y: q.y, on: !!m.on, at: now });
@@ -554,7 +559,7 @@ function buildModel(now, key) {
   return {
     key, people, share, speakerId: S.speakerId,
     topic: S.state.topic || '', show: S.state.show || SHOW_DEFAULT, caps, captionsOn: S.captionsOn, live: liveModel(now),
-    pos: posMap(), z: S.state.z || {}
+    pos: posMap(), z: S.state.z || {}, danmaku: S.danmaku
   };
 }
 
@@ -580,6 +585,12 @@ function showMeeting() {
         <div class="frame"></div>
       </div>
     </div></div>
+    <div class="dm" id="dm" role="group" aria-label="弾幕" hidden>
+      <div class="dm-row"><input class="input" id="dm-in" maxlength="${DM_MAX}" placeholder="流す字" aria-label="流す字" autocomplete="off" enterkeyhint="send">
+        <button type="button" class="btn pri" id="dm-go">送る</button></div>
+      <div class="dm-row">${DM_PRESETS.map((t) => `<button type="button" class="btn" data-dt="${esc(t)}">${esc(t)}</button>`).join('')}</div>
+      <div class="dm-kinds" role="group" aria-label="種類">${DM_KINDS.map((k) => `<button type="button" data-dk="${k.id}">${k.label}</button>`).join('')}</div>
+    </div>
     <div class="people" id="people"></div>
     <div class="bar" id="bar">
       <div class="outnote"><div class="k"><i></i>ここより上が録画される範囲（1920×1080）</div><div>この操作バーは録画に映りません</div></div>
@@ -591,6 +602,7 @@ function showMeeting() {
       ${ctl('c-echo', icon('echo'), 'エコー')}
       ${ctl('c-bgm', MUSIC_SVG, 'BGM')}
       ${ctl('c-se', SE_SVG, '効果音')}
+      ${ctl('c-dm', DM_SVG, '弾幕')}
       ${ctl('c-snd', icon('sliders'), '音の設定')}
       <div class="sep"></div>
       ${ctl('c-leave', icon('leave'), '退室', 'leave')}
@@ -612,6 +624,7 @@ function showMeeting() {
   $('#c-snd').addEventListener('click', openSoundDialog);
   $('#c-leave').addEventListener('click', askLeave);
   setupEchoButton();
+  setupDanmaku();
   setupStagePointer();
   setupPeople();
   dbg('sr', recog ? '動作中' : '-');
@@ -1107,12 +1120,18 @@ function stopCaptions() {
   if (recog) { try { recog.stop(); } catch (e) { /* なし */ } }
 }
 
+// その人のキャラの色（字幕・弾幕）
+function colorOf(who) {
+  const ch = who === S.myId ? S.char : ((S.remote.get(who) || {}).char || (S.members[who] && S.members[who].char) || 'sennin');
+  return charOf(ch).bg;
+}
+
 const seenFinal = new Set();
 function onCaption(who, id, text, final) {
   const name = personName(who);
-  const ch = who === S.myId ? S.char : ((S.remote.get(who) || {}).char || (S.members[who] && S.members[who].char) || 'sennin');
-  S.caption = { id, who, name, color: charOf(ch).bg, text, final, at: performance.now() };
-  S.caps.set(who, { text, final, color: charOf(ch).bg, at: performance.now() });
+  const color = colorOf(who);
+  S.caption = { id, who, name, color, text, final, at: performance.now() };
+  S.caps.set(who, { text, final, color, at: performance.now() });
   if (final && !seenFinal.has(id)) {
     seenFinal.add(id);
     S.transcript.push({ t: Date.now(), name, text });
@@ -1620,6 +1639,76 @@ function openSeDialog() {
     $('#se-vv', scrim).textContent = `${SE.vol}%`;
   });
   $('#b-seclose', scrim).addEventListener('click', () => closeDialog());
+}
+
+// ---------- 弾幕 ----------
+// 送った字を、全員の舞台に出す（録画にも入る）。色は受け取った側で、送った人のキャラから決める
+const DM_SVG = '<svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 6.5h11M3.5 12h11M8 17.5h12M4 6.5h1.5M18 12h2.5M3.5 17.5H5"/></svg>';
+const DM_PRESETS = ['草', '8888', 'それな', '！？'];
+const DM_WAIT = 300;   // 続けて送るときに空ける間（ミリ秒）
+let dmSentAt = -Infinity;
+function savedDmKind() { try { return localStorage.getItem('ck-dm') || ''; } catch (e) { return ''; } }
+// 送れたら true
+function sendDanmaku(text, kind) {
+  const d = cleanDanmaku({ text, kind });
+  const now = performance.now();
+  if (!d || !S.mesh || now - dmSentAt < DM_WAIT) return false;
+  dmSentAt = now;
+  S.mesh.broadcast({ t: 'dm', text: d.text, kind: d.kind }, true);
+  S.danmaku.add(d, colorOf(S.myId));
+  return true;
+}
+function setupDanmaku() {
+  const box = $('#dm'), inp = $('#dm-in'), btn = $('#c-dm');
+  let kind = (DM_KINDS.find((k) => k.id === savedDmKind()) || DM_KINDS[0]).id;
+  const paint = () => $$('[data-dk]', box).forEach((b) => {
+    b.classList.toggle('on', b.dataset.dk === kind);
+    b.setAttribute('aria-pressed', b.dataset.dk === kind);
+  });
+  const open = (on) => {
+    box.hidden = !on;
+    btn.classList.toggle('on', on);
+    btn.setAttribute('aria-expanded', on);
+    if (!on) inp.blur();
+    else if (!touchUi()) inp.focus();   // 携帯では、定型ボタンだけ使うときにキーボードが出ないように
+    fitStage();
+  };
+  const sendTyped = () => { if (sendDanmaku(inp.value, kind)) inp.value = ''; };
+  btn.setAttribute('aria-expanded', 'false');
+  btn.addEventListener('click', () => open(box.hidden));
+  inp.addEventListener('keydown', (ev) => {
+    if (ev.key !== 'Enter' || ev.isComposing || ev.keyCode === 229) return;   // 変換を確定する Enter では送らない
+    ev.preventDefault();
+    if (!ev.repeat) sendTyped();
+  });
+  box.addEventListener('keydown', (ev) => { if (ev.key === 'Escape' && !ev.isComposing) { open(false); btn.focus(); } });
+  // ボタンを押しても打つ欄から離れない（携帯のキーボードが閉じず、続けて打てる）
+  box.addEventListener('mousedown', (ev) => { if (ev.target.closest('button')) ev.preventDefault(); });
+  box.addEventListener('click', (ev) => {
+    const b = ev.target.closest('button');
+    if (!b) return;
+    if (b.id === 'dm-go') sendTyped();
+    else if (b.dataset.dt) sendDanmaku(b.dataset.dt, kind);
+    else if (b.dataset.dk) {
+      kind = b.dataset.dk;
+      try { localStorage.setItem('ck-dm', kind); } catch (e) { /* なし */ }
+      paint();
+    }
+  });
+  // iPhone はキーボードが出ても画面の高さが変わらないので、隠れる高さを測って、欄をその上に逃がす（CSS の --kb）
+  const vv = window.visualViewport;
+  if (vv) {
+    const fit = () => {
+      const kb = document.activeElement === inp && vv.scale < 1.05 ? Math.max(0, window.innerHeight - vv.height - vv.offsetTop) : 0;
+      box.style.setProperty('--kb', `${Math.round(kb)}px`);
+      box.classList.toggle('kb', kb > 80);
+    };
+    vv.addEventListener('resize', fit);
+    vv.addEventListener('scroll', fit);
+    inp.addEventListener('focus', fit);
+    inp.addEventListener('blur', fit);
+  }
+  paint();
 }
 
 // ---------- 5 退室 ----------

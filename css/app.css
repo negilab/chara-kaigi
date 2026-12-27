@@ -144,6 +144,16 @@ body.meeting{background:#090c15;overflow:hidden}
 #c-echo{touch-action:none;-webkit-user-select:none;user-select:none;-webkit-touch-callout:none}
 .sep{width:1px;height:36px;background:var(--line);margin:0 6px 20px}
 
+/* 弾幕の欄（操作バーの上。録画に映らない） */
+.dm{position:absolute;left:50%;bottom:max(116px,calc(var(--kb,0px) + 8px));transform:translateX(-50%);z-index:20;width:min(520px,calc(100% - 32px));padding:14px;border-radius:18px;background:var(--surface);border:1px solid var(--line);box-shadow:0 20px 50px rgba(0,0,0,.4);display:flex;flex-direction:column;gap:10px}
+.dm-row{display:flex;gap:8px}
+.dm .input{flex:1;min-width:0;height:48px}
+.dm .btn{height:48px;flex:none}
+.dm .btn[data-dt]{flex:1;height:44px;padding:0 6px}
+.dm-kinds{display:flex;padding:3px;border-radius:12px;background:var(--bg2);border:1px solid var(--line)}
+.dm-kinds button{flex:1;height:44px;border-radius:9px;font-size:14px;font-weight:700;color:#c6ccdb;white-space:nowrap}
+.dm-kinds button.on{background:var(--ac);color:#0f1422}
+
 /* お知らせ */
 .toast{position:fixed;left:50%;bottom:128px;transform:translateX(-50%);z-index:200;display:flex;align-items:center;gap:10px;min-height:46px;padding:10px 20px;border-radius:23px;background:rgba(12,16,30,.94);border:1px solid rgba(134,168,255,.4);font-size:14px;font-weight:700;color:#dfe6ff;max-width:80vw;transition:opacity .25s;pointer-events:none}
 .toast svg{width:18px;height:18px;color:var(--ac)}
@@ -268,7 +278,8 @@ input[type=range]:focus-visible{outline:2px solid var(--ac);outline-offset:2px;b
 .swapgrid .ch .nm{font-size:13px;padding:7px 2px 1px;min-height:28px}
 .swapgrid .ck{width:20px;height:20px}
 /* 窓が狭いとき: 操作バーの左右の字がボタン列に重ならないように隠す（録画中の表示はバーの上に出す） */
-@media (max-width:1660px){
+@media (max-width:1960px){.bar{gap:8px}}
+@media (max-width:1880px){
   .outnote{display:none}
   .outright>span:not(.recpill){display:none}
   .outright{top:auto;bottom:calc(100% + 12px);transform:none}
@@ -379,6 +390,8 @@ input[type=range]:focus-visible{outline:2px solid var(--ac);outline-offset:2px;b
   .pp-n{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:700}
   .pp-n i{font-style:normal;font-weight:500;font-size:11.5px;color:var(--sub);margin-left:6px}
   .pp-note{font-size:12px;color:var(--mute);padding-top:8px;line-height:1.6}
+  /* 弾幕の欄は舞台のすぐ下（キーボードが出ても、舞台と打つ欄が見えるように） */
+  .dm{position:relative;left:auto;bottom:auto;transform:none;flex:none;width:auto;margin:8px 12px 4px;padding:10px;gap:8px}
   .bar{position:relative;inset:auto;flex:none;height:auto;display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:8px 4px;align-items:start;padding:10px 6px calc(8px + env(safe-area-inset-bottom))}
   .ctl{width:auto;min-width:0;gap:4px}
   .ctl .b{width:48px;height:48px}
@@ -393,6 +406,8 @@ input[type=range]:focus-visible{outline:2px solid var(--ac);outline-offset:2px;b
 @media (max-height:500px) and (orientation:landscape){
   .meet{display:flex;flex-direction:column;padding:0 env(safe-area-inset-right) 0 env(safe-area-inset-left)}
   .stagebox{position:relative;inset:auto;flex:1;min-height:0}
+  .dm{bottom:max(84px,calc(var(--kb,0px) + 6px));width:min(600px,calc(100% - 24px));padding:8px;gap:6px}
+  .dm.kb>:not(:first-child){display:none}   /* キーボードが出ているあいだは、見える高さが低いので打つ欄だけ */
   .bar{position:relative;inset:auto;flex:none;height:auto;gap:2px;align-items:flex-start;padding:6px 4px calc(4px + env(safe-area-inset-bottom))}
   .ctl{width:auto;flex:1 1 0;min-width:0;gap:3px}
   .ctl .b{width:44px;height:44px}

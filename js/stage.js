@@ -155,6 +155,7 @@ export function createStage() {
   function update(model, now) {
     const dt = lastNow ? Math.min(100, now - lastNow) : 16;
     lastNow = now;
+    if (model.danmaku) model.danmaku.update(now);
     const lay = computeLayout(model.people, model.pos);
     const k = 1 - Math.exp(-dt / 120);
     const kt = 1 - Math.exp(-dt / 90);
@@ -480,6 +481,7 @@ export function createStage() {
     });
     badges.forEach((b) => drawBadge(g, b));
     drawTags(g, model);
+    if (model.danmaku) model.danmaku.draw(g);   // 弾幕はいちばん上（画面共有のあいだも、録画にも出る）
     g.restore();
   }
 
