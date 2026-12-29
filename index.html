@@ -6,13 +6,33 @@
 <title>meet'</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link href="https://fonts.googleapis.com/css2?family=M+PLUS+Rounded+1c:wght@400;500;700;800&display=swap" rel="stylesheet">
+<link href="https://fonts.googleapis.com/css2?family=M+PLUS+Rounded+1c:wght@400;500;700;800&display=swap" rel="stylesheet" media="print" onload="this.media='all'">
 <link rel="stylesheet" href="css/app.css">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect width='24' height='24' rx='7' fill='%2386a8ff'/%3E%3Cpath d='M6 7.5A2 2 0 0 1 8 5.5h8a2 2 0 0 1 2 2v6a2 2 0 0 1-2 2h-5l-3.5 3v-3a1.5 1.5 0 0 1-1.5-1.5z' fill='none' stroke='%230f1422' stroke-width='1.8' stroke-linejoin='round'/%3E%3C/svg%3E">
 </head>
 <body>
-<div id="app"></div>
+<div id="app"><div class="boot" style="padding:80px 24px;text-align:center;color:#c6ccdb;font-size:15px;line-height:1.8">読み込んでいます</div></div>
 <div id="layer"></div>
+<script>
+// 部品を読み込めない時の知らせ（部品が読めなくても動くように、ここに直に書く）
+(function () {
+  var shown = false;
+  function fail() {
+    if (window.__ckStarted || shown) return;
+    shown = true;
+    var b = document.querySelector('#app .boot');
+    b.innerHTML = '<p style="font-size:18px;font-weight:700;margin:0 0 8px">画面を読み込めませんでした</p>' +
+      '<p style="margin:0 0 20px">通信の具合を確かめて、読み込み直してください。</p>' +
+      '<button type="button" style="height:48px;padding:0 24px;border:0;border-radius:14px;background:#86a8ff;color:#0f1422;font:inherit;font-weight:700;cursor:pointer">読み込み直す</button>';
+    b.querySelector('button').onclick = function () { location.reload(); };
+  }
+  window.addEventListener('error', function (ev) {
+    var t = ev.target;
+    if (!t || t === window || t.tagName === 'SCRIPT') fail();
+  }, true);
+  setTimeout(fail, 20000);
+})();
+</script>
 <script type="module" src="js/main.js"></script>
 </body>
 </html>

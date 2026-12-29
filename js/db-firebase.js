@@ -12,9 +12,16 @@ export async function createFirebaseDb(config) {
   const db = fdb.getDatabase(app);
   const r = (p) => fdb.ref(db, p);
   const leaving = new Map();
+  // サーバの時計と、この端末の時計の差（つながった時にサーバから届く）
+  let offset = 0;
+  const timeReady = new Promise((res) => {
+    fdb.onValue(r('.info/serverTimeOffset'), (s) => { if (s.exists()) { offset = Number(s.val()) || 0; res(); } });
+  });
 
   return {
     mode: 'firebase',
+    // サーバの時計での今（ミリ秒）
+    async now() { await timeReady; return Math.round(Date.now() + offset); },
     async get(path) { const s = await fdb.get(r(path)); return s.exists() ? s.val() : null; },
     set(path, val) { return fdb.set(r(path), val); },
     update(path, obj) { return fdb.update(r(path), obj); },

@@ -4,10 +4,10 @@ import {
   hhmm, ymd, pad2, mmss, download, voiceEditor
 } from './common.js';
 import { getDb, isLocalMode } from './db.js';
-import { Room, createRoom, roomInfo, cleanupOldRooms, newMemberId, validRoomId, MAX_MEMBERS } from './room.js';
+import { Room, createRoom, roomInfo, removeMember, cleanupOldRooms, newMemberId, cleanRoomId, MAX_MEMBERS, BEAT, GONE } from './room.js';
 import { Mesh } from './mesh.js';
-import { LocalMedia, SND_KEYS, getPref, setPref } from './audio.js';
-import { createStage, W, H, SIZE_W, SIZE_LABEL, computeLayout, cleanPos, POS_X, POS_Y } from './stage.js';
+import { LocalMedia, SND_KEYS, getPref, setPref, onPrefFail, getVol } from './audio.js';
+import { createStage, W, H, SIZE_W, SIZE_LABEL, computeLayout, topicBox, cleanPos, lowest, POS_X, POS_Y } from './stage.js';
 import { initFace, detectFace } from './face.js';
 import { createDanmaku, cleanDanmaku, DM_KINDS, DM_MAX } from './danmaku.js';
 
@@ -18,7 +18,7 @@ const layer = $('#layer');
 
 const S = {
   db: null,
-  roomId: params.get('room') || '',
+  roomId: cleanRoomId(params.get('room')),
   myId: newMemberId(),
   name: '',
   char: 'sennin',
@@ -36,6 +36,7 @@ const S = {
   mesh: null,
   members: {},
   state: {},
+  stateIn: false,        // 部屋の状態が1回でも届いたか
   remote: new Map(),     // id → { st, char, mic, lv, at, talkAt, audio, shareVideo }
   arts: {},
   stage: createStage(),
@@ -48,7 +49,8 @@ const S = {
   transcript: [],
   rec: null,
   share: null,           // 自分の画面共有 { stream, track, video }
-  meetStart: 0
+  meetStart: 0,          // 部屋に会議の始まりが無い時に使う（いちばん早く入った人の時刻）
+  clockOff: 0            // サーバの時計と、この端末の時計の差
 };
 
 const NAME_MAX = 20;
@@ -63,6 +65,12 @@ const touchUi = () => phoneMQ.matches || coarseMQ.matches;
 const CAN_SHARE = !!(navigator.mediaDevices && navigator.mediaDevices.getDisplayMedia);
 
 // ---------- 小さな道具 ----------
+// 返事を待つのは ms まで。過ぎたら失敗として扱う
+const WAIT_MS = 15000;
+function withTimeout(p, ms = WAIT_MS) {
+  let t = 0;
+  return Promise.race([p, new Promise((_, rej) => { t = setTimeout(() => rej(new Error('返事がありません')), ms); })]).finally(() => clearTimeout(t));
+}
 let toastTimer = 0;
 function toast(msg, ms = 3200) {
   let t = $('#toast');
@@ -92,17 +100,20 @@ function savedBlink() {
 function setBlink(v, keep) {
   S.blink = v;
   S.anim.setBlinkSens(v);
-  if (keep) { try { localStorage.setItem('ck-blink', String(v)); } catch (e) { /* なし */ } }
+  if (keep) setPref('ck-blink', v);
 }
 // 0（鈍い）で +24dB、80 で 0dB、100（敏感）で -6dB
 function setMouth(v, keep) {
   S.mouth = v;
   S.anim.setMouthGate((MOUTH_DEFAULT - v) * 0.3);
-  if (keep) { try { localStorage.setItem('ck-mouth', String(v)); } catch (e) { /* なし */ } }
+  if (keep) setPref('ck-mouth', v);
 }
 
-function rememberName(n) { try { localStorage.setItem('ck-name', n); } catch (e) { /* なし */ } }
+onPrefFail(() => toast('この端末では、名前や音量などの設定を保存できません。次に開いた時は、もう一度選んでください。', 6000));
+function rememberName(n) { setPref('ck-name', n); }
 function savedName() { try { return localStorage.getItem('ck-name') || ''; } catch (e) { return ''; } }
+// 招待の URL の期限（部屋を片付ける決まりは room.js の cleanupOldRooms）
+const URL_DAYS = '部屋を作ってから24時間使えます', URL_KEEP = '会議に人がいる間は、その後も使えます';
 function roomUrl(id) { const u = new URL(location.href); u.search = `?room=${id}`; u.hash = ''; return u.href; }
 
 // ---------- 1 入口 ----------
@@ -125,6 +136,7 @@ function showCreate(done) {
       <div class="step"><span class="n">${icon('check')}</span>この URL を参加する人に送ってください</div>
       <div class="url"><div class="input">${icon('link')}<span>${esc(roomUrl(S.roomId).replace(/^https?:\/\//, ''))}</span></div>
         <button type="button" class="btn" id="b-copy">${icon('copy')}URL をコピー</button></div>
+      <div class="url-lim">この URL は、${URL_DAYS}。<br>${URL_KEEP}。</div>
       <div class="copied" id="copied" hidden>${icon('check')}コピーしました</div>
       <div class="spacer"></div>
       <button type="button" class="btn pri full" id="b-go" style="margin-top:28px">入る${icon('arrow')}</button>` : ''}
@@ -135,17 +147,20 @@ function showCreate(done) {
       ev.preventDefault();
       const name = $('#in-name').value.trim();
       if (!name) return showErr('名前を入れてください');
-      $('#b-create').disabled = true;
+      const btn = $('#b-create');
+      btn.disabled = true; btn.textContent = 'つないでいます';
+      $('#err').hidden = true;
       try {
         S.name = name; rememberName(name);
         S.showInit = $('#in-show').value.trim();
-        S.roomId = await createRoom(S.db, name, S.showInit || SHOW_DEFAULT);
+        S.roomId = await withTimeout(createRoom(S.db, name, S.showInit || SHOW_DEFAULT));
         S.hostName = name;
+        try { sessionStorage.setItem('ck-made', JSON.stringify({ room: S.roomId, show: S.showInit })); } catch (e) { /* なし */ }
         history.replaceState(null, '', roomUrl(S.roomId));
         showCreate(true);
       } catch (e) {
         console.warn(e);
-        $('#b-create').disabled = false;
+        btn.disabled = false; btn.textContent = '部屋を作る';
         showErr('部屋を作れませんでした。通信の具合を確かめて、もう一度押してください。');
       }
     });
@@ -159,11 +174,47 @@ function showCreate(done) {
 
 function showErr(msg) { const e = $('#err'); if (e) { e.textContent = msg; e.hidden = false; } }
 
+// ---- 読み込み直した時に、前の自分を名簿から片付ける ----
+// このタブで会議に入っている人を覚え、入っているあいだは鍵（Web Locks）を持つ。
+// 次に開いた時、鍵が空いていれば前の自分はもういないので消す（タブを複製しただけなら、鍵がふさがっているので消さない）
+let freeMe = null;
+function holdMe() {
+  try { sessionStorage.setItem('ck-me', JSON.stringify({ room: S.roomId, id: S.myId })); } catch (e) { /* なし */ }
+  if (navigator.locks) navigator.locks.request(`ck-member-${S.myId}`, () => new Promise((r) => { freeMe = r; })).catch(() => {});
+}
+function releaseMe() {
+  try { sessionStorage.removeItem('ck-me'); } catch (e) { /* なし */ }
+  if (freeMe) freeMe();
+  freeMe = null;
+}
+// ms まで待つ。前の自分がまだ残っていれば true
+async function clearOldMe(ms) {
+  let old = null;
+  try { old = JSON.parse(sessionStorage.getItem('ck-me') || 'null'); } catch (e) { /* なし */ }
+  if (!old || old.room !== S.roomId || !navigator.locks) return false;
+  for (const end = performance.now() + ms; performance.now() < end;) {   // 前のページの後始末を待つ
+    const gone = await navigator.locks.request(`ck-member-${old.id}`, { ifAvailable: true }, (lock) => !!lock);
+    if (gone) { await removeMember(S.db, S.roomId, old.id); releaseMe(); return false; }
+    await new Promise((r) => setTimeout(r, 250));
+  }
+  return true;
+}
+// 前の自分を片付けてから、部屋の様子を読む。急に落ちたタブは、鍵が空くまで5秒ほどかかる事がある。
+// 前の自分が残っているために満員なら、もう8秒まで待つ
+async function lookRoom() {
+  const clear = (ms) => clearOldMe(ms).catch((e) => { console.warn(e); return false; });
+  const left = await clear(1500);
+  const info = await roomInfo(S.db, S.roomId);
+  if (!info.full || !left) return info;
+  await clear(8000);
+  return roomInfo(S.db, S.roomId);
+}
+
 async function showInvite() {
   S.screen = 'entry';
-  app.innerHTML = topBar();
+  app.innerHTML = topBar() + '<div class="entry"><div class="lead">つないでいます</div></div>';
   let info;
-  try { info = await roomInfo(S.db, S.roomId); } catch (e) { info = { exists: false, error: true }; }
+  try { info = await withTimeout(lookRoom()); } catch (e) { info = { exists: false, error: true }; }
   if (!info.exists || info.full) {
     const title = info.error ? '部屋の様子を読めませんでした' : info.full ? 'この部屋は満員です' : 'この部屋は見つかりません';
     const lead = info.error ? '通信の具合を確かめて、ページを読み込み直してください。'
@@ -175,6 +226,15 @@ async function showInvite() {
     return;
   }
   S.hostName = info.hostName;
+  // このタブで作った部屋なら（読み込み直した時など）、作った人の画面を出す
+  let made = null;
+  try { made = JSON.parse(sessionStorage.getItem('ck-made') || 'null'); } catch (e) { /* なし */ }
+  if (made && made.room === S.roomId) {
+    S.name = info.hostName;
+    S.showInit = made.show;
+    showCreate(true);
+    return;
+  }
   const host = esc(info.hostName || '');
   app.innerHTML = topBar() + `
   <div class="entry"><div class="col"><div class="tag"><i></i>URL を開いて来た人</div>
@@ -186,7 +246,7 @@ async function showInvite() {
       <input class="input" id="in-name" maxlength="${NAME_MAX}" value="${esc(savedName())}">
       <div class="err" id="err" hidden></div>
       <div class="spacer"></div>
-      <button class="btn pri full" type="submit" style="margin-top:28px">${host}さんの部屋に入る${icon('arrow')}</button>
+      <button class="btn pri full btn-wrap" type="submit" style="margin-top:28px">${host}さんの部屋に入る${icon('arrow')}</button>
       <div class="hint">次の画面で、会議で使うキャラを選びます</div>
     </form></div></div>`;
   $('#in-name').focus();
@@ -206,18 +266,45 @@ let heardAt = 0;
 
 function charCard(c, sel) {
   return `<button type="button" class="ch ${sel ? 'sel' : ''}" data-ch="${c.id}" aria-pressed="${sel}">
-    <div class="pic"><img src="characters/${c.id}/card.jpg" alt="${esc(c.name)}"></div>
+    <div class="pic"><img src="characters/${c.id}/card.jpg" alt="${esc(c.name)}"><span class="use" hidden>使用中</span></div>
     <div class="nm">${esc(c.name)}<span class="ck">${icon('check')}</span></div></button>`;
 }
 
+// ほかの人が使っているキャラに「使用中」と出す（選ぶ事はできる）。入る前は部屋の名簿を見張り、入った後は onMembers が呼ぶ
+let unwatchUsed = null;
+function paintUsed(members) {
+  const used = new Set(Object.keys(members).filter((id) => id !== S.myId).map((id) => members[id].char));
+  $$('.ch[data-ch]').forEach((b) => { $('.use', b).hidden = !used.has(b.dataset.ch); });
+}
+function watchUsed() {
+  if (!unwatchUsed) unwatchUsed = S.db.onValue(`rooms/${S.roomId}/members`, (v) => { if (S.screen === 'prep') paintUsed(v || {}); });
+}
+
+// 選んだキャラを、この端末に覚える
+function savedChar() { const id = getPref('ck-char', ''); return charOf(id).id === id ? id : S.char; }
 async function setChar(id) {
   S.char = id;
+  setPref('ck-char', id);
   S.voice = cleanVoice(S.defaults[id]);
   if (S.media) S.media.applyVoice(S.voice);
+  if (S.room) S.room.updateMe({ char: id });
   S.myArt = null;
   try { const art = await loadArt(id); if (S.char === id) { S.myArt = art; S.anim.setArt(art); } } catch (e) { console.warn(e); }
-  if (S.room) S.room.updateMe({ char: id });
 }
+
+// 使っているキャラの絵で、読めなかった物を5秒おきに読み直す
+setInterval(() => {
+  if (S.screen !== 'prep' && S.screen !== 'meet') return;
+  if (!S.myArt || S.myArt.missing) {
+    const id = S.char;
+    loadArt(id).then((art) => { if (S.char === id) { S.myArt = art; S.anim.setArt(art); } }).catch(() => {});
+  }
+  if (S.screen !== 'meet') return;
+  new Set(Object.keys(S.members).map((id) => S.members[id].char)).forEach((ch) => {
+    const a = S.arts[ch];
+    if (!a || a.missing) loadArt(ch).then((art) => { S.arts[ch] = art; }).catch(() => {});
+  });
+}, 5000);
 
 async function goPrep() {
   S.screen = 'prep';
@@ -227,13 +314,15 @@ async function goPrep() {
     <div class="left">
       <h1>会議で使うキャラを選ぶ</h1>
       <div class="lead">選んだキャラの絵と声で参加します。会議の途中でも替えられます。</div>
+      <div class="err err-top" id="err-mic" role="alert" hidden></div>
       <div class="grid" id="grid">${CHARS.map((c) => charCard(c, c.id === S.char)).join('')}</div>
     </div>
     <div class="card right">
       <div class="stagepv"><canvas id="pv" width="1280" height="720"></canvas></div>
       <div class="who"><b id="pv-name">${esc(charOf(S.char).name)}</b></div>
       <div class="desc" id="pv-desc">マイクに向かって話すと、この絵の口が動きます。</div>
-      <button type="button" class="btn" id="b-voice" style="margin-bottom:24px">${icon('sliders')}声を調整</button>
+      <div class="vbtns"><button type="button" class="btn" id="b-voice">${icon('sliders')}声を調整</button>
+        <button type="button" class="btn" id="b-try" disabled>${icon('play')}試しに聞く</button></div>
       <div class="row">${icon('mic')}<span>マイクの入力レベル</span><span class="r no" id="heard">準備しています</span></div>
       <div class="meter" id="meter">${METER_H.map((h) => `<i style="height:${30 + h * 2.6}%"></i>`).join('')}</div>
       <div class="note">字幕を作るため、話した声（加工する前の声）は Chrome の音声認識で Google に送られます。</div>
@@ -243,15 +332,22 @@ async function goPrep() {
     </div>
   </div>`;
   preview = $('#pv').getContext('2d');
-  await setChar(S.char);
+  watchUsed();
+  setChar(S.char);   // 絵は待たない（届かなくても、ほかのキャラを選ぶ・マイクの準備・入るが進むように）
   $('#grid').addEventListener('click', (ev) => {
     const b = ev.target.closest('[data-ch]');
     if (!b) return;
     $$('#grid .ch').forEach((x) => { x.classList.toggle('sel', x === b); x.setAttribute('aria-pressed', x === b); });
     $('#pv-name').textContent = charOf(b.dataset.ch).name;
-    setChar(b.dataset.ch);
+    if (b.dataset.ch !== S.char) setChar(b.dataset.ch);   // 今と同じキャラなら、調整した声をそのままにする
   });
   $('#b-voice').addEventListener('click', () => openVoiceDialog(false));
+  $('#b-try').addEventListener('click', () => {
+    if (!S.media) return;
+    S.media.setMonitor(!S.media.monitorOn);
+    paintTry();
+    if (S.media.monitorOn) toast('ヘッドホンで聞いてください。スピーカーだと音が回ります');
+  });
   $('#b-join').addEventListener('click', () => joinMeeting());
 
   if (!S.media) {
@@ -262,15 +358,43 @@ async function goPrep() {
       m.applyVoice(S.voice);
     } catch (e) {
       console.warn(e);
-      showErr('マイクを使えません。アドレスバーの左の印から、このページにマイクを許可して、読み込み直してください。');
+      S.micErr = true;
+      const box = $('#err-mic');
+      box.hidden = false;
+      box.textContent = 'マイクを使えません。アドレスバーの左の印から、このページにマイクを許可して、読み込み直してください。';
+      $('#heard').textContent = 'マイクを使えません';
+      paintMon();
       return;
     }
-    if (m.hasCamera) initFace();
+    paintMon();
+    if (m.hasCamera) {
+      // 読み取りを始められない時・20秒たっても始まらない時は、説明を替える（あとから始まれば、元の説明に戻す）
+      const late = setTimeout(() => paintPvDesc(false), 20000);
+      initFace().then((ok) => { clearTimeout(late); paintPvDesc(ok); });
+    }
   }
-  $('#pv-desc').textContent = S.media.hasCamera
-    ? 'マイクに向かって話すと、この絵の口が動きます。カメラで顔の向きと瞬きを読み取ります（カメラの映像はどこにも送りません）。'
-    : 'マイクに向かって話すと、この絵の口が動きます。カメラが使えないため、瞬きは自動、顔の向きは正面になります。';
+  paintPvDesc(faceOk);
+  paintTry();
   $('#b-join').disabled = false;
+}
+
+// キャラ選びの「試しに聞く」。マイクが使えるあいだだけ押せる
+function paintTry() {
+  const b = $('#b-try');
+  if (!b) return;
+  b.disabled = !S.media;
+  b.innerHTML = S.media && S.media.monitorOn ? `${icon('stop')}止める` : `${icon('play')}試しに聞く`;
+}
+
+// 顔の読み取りの説明。ok: 読み取りを始められるか
+let faceOk = true;
+function paintPvDesc(ok) {
+  faceOk = ok;
+  const el = $('#pv-desc');
+  if (!el || !S.media) return;
+  el.textContent = 'マイクに向かって話すと、この絵の口が動きます。' + (S.media.hasCamera && ok
+    ? 'カメラで顔の向きと瞬きを読み取ります（カメラの映像はどこにも送りません）。'
+    : `${S.media.hasCamera ? '顔の読み取りを始められない' : 'カメラが使えない'}ため、瞬きは自動、顔の向きは正面になります。`);
 }
 
 function drawPrep(now) {
@@ -286,7 +410,7 @@ function drawPrep(now) {
   const heard = $('#heard');
   if (heard && S.media) {
     const ok = now - heardAt < 2500;
-    heard.textContent = ok ? '声が届いています' : '声が届いていません';
+    heard.textContent = ok ? '声が届いています' : S.media.inGainV ? '声が届いていません' : 'マイクの音量が0%です';
     heard.classList.toggle('no', !ok);
   }
 }
@@ -310,10 +434,20 @@ function closeDialog() {
   const f = dlgClose; dlgClose = null;
   if (f) f();
 }
-document.addEventListener('keydown', (ev) => { if (ev.key === 'Escape' && layer.innerHTML) closeDialog(); });
+document.addEventListener('keydown', (ev) => { if (ev.key === 'Escape' && !ev.isComposing && layer.innerHTML) closeDialog(); });
 
+const MON_NOTE = '試しに聞くときは、ヘッドホンをつけてください。<br>スピーカーだと音が回って、ピーッと鳴ることがあります。';
+// 「試しに聞く」は、マイクが使えるあいだだけ押せる
+function paintMon() {
+  const b = $('#b-mon'), t = $('#mon-note');
+  if (!b) return;
+  b.disabled = !S.media;
+  t.innerHTML = S.media ? MON_NOTE : S.micErr ? 'マイクを使えないため、試しに聞けません。' : 'マイクを準備しています。';
+}
 function openVoiceDialog(withGrid) {
-  let monitor = false;
+  let monitor = !!(S.media && S.media.monitorOn);   // 「音の設定」の「自分の声を聞く」や、キャラ選びの「試しに聞く」がオンなら、聞こえている状態から始める
+  const keep = monitor;
+  const monLabel = () => (monitor ? `${icon('stop')}止める` : `${icon('play')}試しに聞く`);
   const scrim = openDialog(`
     <button type="button" class="x" aria-label="閉じる">${icon('close')}</button>
     <h2>${withGrid ? 'キャラを替える' : '声を調整'}</h2>
@@ -321,12 +455,13 @@ function openVoiceDialog(withGrid) {
     ${withGrid ? `<div class="swapgrid" id="swapgrid">${CHARS.map((c) => charCard(c, c.id === S.char)).join('')}</div>` : ''}
     <div id="ve"></div>
     <div class="acts" style="margin-top:22px">
-      <div class="l">試しに聞くときは、ヘッドホンをつけてください。<br>スピーカーだと音が回って、ピーッと鳴ることがあります。</div>
+      <div class="l" id="mon-note"></div>
       <button type="button" class="btn ghost" id="b-reset">初めの声に戻す</button>
-      <button type="button" class="btn" id="b-mon">${icon('play')}試しに聞く</button>
+      <button type="button" class="btn" id="b-mon">${monLabel()}</button>
       <button type="button" class="btn pri" id="b-ok" style="width:120px">閉じる</button>
-    </div>`, () => { if (S.media) S.media.setMonitor(false); }, true);
+    </div>`, () => { if (S.media) S.media.setMonitor(keep && monitor); paintTry(); }, true);   // 窓の中で始めた分だけ止める
   const ed = voiceEditor($('#ve', scrim), S.voice, (v) => { S.voice = v; if (S.media) S.media.applyVoice(v); });
+  paintMon();
   $('#b-ok', scrim).addEventListener('click', () => closeDialog());
   $('#b-reset', scrim).addEventListener('click', () => {
     S.voice = cleanVoice(S.defaults[S.char]);
@@ -337,59 +472,139 @@ function openVoiceDialog(withGrid) {
     if (!S.media) return;
     monitor = !monitor;
     S.media.setMonitor(monitor);
-    ev.currentTarget.innerHTML = monitor ? `${icon('stop')}止める` : `${icon('play')}試しに聞く`;
+    ev.currentTarget.innerHTML = monLabel();
   });
   if (withGrid) {
-    $('#swapgrid', scrim).addEventListener('click', async (ev) => {
+    paintUsed(S.members);
+    $('#swapgrid', scrim).addEventListener('click', (ev) => {
       const b = ev.target.closest('[data-ch]');
-      if (!b) return;
+      if (!b || b.dataset.ch === S.char) return;   // 今と同じキャラなら、調整した声をそのままにする
       $$('#swapgrid .ch').forEach((x) => { x.classList.toggle('sel', x === b); x.setAttribute('aria-pressed', x === b); });
-      await setChar(b.dataset.ch);
+      setChar(b.dataset.ch);
       ed.set(S.voice);
     });
   }
 }
 
 // ---------- 3 会議 ----------
+// 保存された最新の声を読み直す。声を調整していない人は、その声に替える（読めない・遅い時は、開いた時の声のまま）
+async function freshVoice() {
+  let v;
+  try { v = await withTimeout(S.db.get('defaults/v'), 5000); } catch (e) { console.warn(e); return; }
+  const asIs = JSON.stringify(S.voice) === JSON.stringify(cleanVoice(S.defaults[S.char]));
+  S.defaults = cleanDefaults(v);
+  if (!asIs) return;
+  S.voice = cleanVoice(S.defaults[S.char]);
+  if (S.media) S.media.applyVoice(S.voice);
+}
+
+let joinTry = 0;
 async function joinMeeting() {
-  const btn = $('#b-join');
-  if (btn) btn.disabled = true;
+  const btn = $('#b-join'), label = btn.innerHTML, mine = ++joinTry;
+  btn.disabled = true; btn.textContent = 'つないでいます';
+  $('#err').hidden = true;
+  const voiceReady = freshVoice();
   const room = new Room(S.db, S.roomId, S.myId);
   let res;
+  S.joinedAt = roomNow();
   try {
-    res = await room.join({ name: S.name, char: S.char, joinedAt: Date.now() });
+    const joining = room.join(meRow());
+    // 待つのをやめたあとで入れていたら、名簿から消す（もう一度押して、入り直していなければ）
+    joining.then((r) => { if (r === 'ok' && res === 'error' && joinTry === mine) room.leave(); }).catch(() => {});
+    res = await withTimeout(joining);
   } catch (e) {
     console.warn(e);
     res = 'error';
   }
   if (res !== 'ok') {
-    if (btn) btn.disabled = false;
+    btn.disabled = false; btn.innerHTML = label;
     showErr(res === 'full' ? `この部屋は満員です（${MAX_MEMBERS}人まで）。` : res === 'missing' ? 'この部屋は見つかりません。会議が終わって部屋が消えたかもしれません。' : '部屋に入れませんでした。通信の具合を確かめて、もう一度押してください。');
     return;
   }
+  await voiceReady;
+  S.media.setMonitor(false);   // キャラ選びで「試しに聞く」のまま入ったら、止める
   S.room = room;
-  S.meetStart = Date.now();
+  if (unwatchUsed) { unwatchUsed(); unwatchUsed = null; }
+  holdMe();
+  S.meetStart = S.joinedAt;
   S.mesh = new Mesh(S.myId, (to, msg) => room.sendSignal(to, msg), {
     onData: onPeerData,
     onTrack: onPeerTrack,
     onOpen: (id) => { S.mesh.sendTo(id, { t: 'hi' }, true); },
-    onState: (id, st) => { const r = S.remote.get(id); if (r) r.conn = st; }
+    onState: (id, st) => { const r = S.remote.get(id); if (r) r.conn = st; },
+    onTrouble: paintLink
   });
   S.mesh.setAudio(S.media.outTrack);
   room.onSignal((from, msg) => S.mesh.handleSignal(from, msg));
   room.onMembers(onMembers);
-  room.onState((st) => { S.state = st; onStateChange(); });
+  let gotState;
+  const firstState = new Promise((r) => { gotState = r; });
+  room.onState((st) => { S.state = st; S.stateIn = true; gotState(); onStateChange(); });
+  room.onFail = onStateFail;
+  room.onSlow = () => toast('通信が止まっています。つながると、ほかの人にも反映されます。', 8000);
   S.arts = {};
   loadAllArts().then((arr) => arr.forEach((a, i) => { if (a) S.arts[CHARS[i].id] = a; }));
-  try { await document.fonts.load('800 50px "M PLUS Rounded 1c"'); await document.fonts.load('700 18px "M PLUS Rounded 1c"'); } catch (e) { /* なし */ }
+  // 字の形と、部屋の状態（会議の始まりなど）は3秒まで待つ。字の形が遅れて届いたら、書き換える場所の大きさを合わせ直す
+  const fonts = Promise.all(['800 50px', '700 18px'].map((f) => document.fonts.load(`${f} "M PLUS Rounded 1c"`))).catch(() => {});
+  await Promise.race([Promise.all([fonts, firstState]), new Promise((r) => setTimeout(r, 3000))]);
+  fonts.then(paintEditHits);
   showMeeting();
   placeMeIfNeeded();
   startCaptions();
+  warnSilent();
+  guardBack();
   window.addEventListener('pagehide', () => { if (S.room) S.room.leave(); });
 }
 
+// 覚えた音量が0%のまま入った時は、その事を知らせる（音量は変えない）
+function warnSilent() {
+  const zero = [!S.media.inGainV && 'マイクの音量', !remoteVol() && '相手の声の音量'].filter(Boolean);
+  if (zero.length) toast(`${zero.join('と')}が0%です。「音の設定」で上げられます。`, 8000);
+}
+
+// 会議の始まりからの時間。始まりも今も、サーバの時計で見る（だれが抜けても・端末の時計がずれていても変わらない）
+function roomNow() { return Date.now() + S.clockOff; }
+function elapsedMs() { return Math.max(0, roomNow() - (Number(S.state.startedAt) || S.meetStart)); }
+// 画面に出す字。会議の始まりが届くまでは空（自分が入った時から数えた、違う時間を出さないように）
+function elapsedText() { return S.stateIn ? mmss(elapsedMs()) : ''; }
+async function syncClock() { try { S.clockOff = (await S.db.now()) - Date.now(); } catch (e) { /* 端末の時計のまま */ } }
+setInterval(() => { if (S.screen === 'meet') syncClock(); }, 10000);
+
+function meRow() { return Object.assign({ name: S.name, char: S.char, joinedAt: S.joinedAt }, S.rec ? { rec: S.rec.kind } : {}); }
+// 名簿から自分が消えていたら（通信が切れて、サーバが抜けた人として片付けた）、同じ人として入り直す。
+// つながりは、相手が閉じたことに mesh が気づいて、つなぎ直す
+let rejoining = false;
+async function rejoin() {
+  if (rejoining) return;
+  rejoining = true;
+  const room = S.room;
+  let res = '';
+  for (const wait of [0, 3000, 10000]) {
+    await new Promise((r) => setTimeout(r, wait));
+    if (S.room !== room) break;
+    try { res = await room.join(meRow(), true); } catch (e) { console.warn(e); res = 'error'; }
+    if (res !== 'error') break;
+  }
+  rejoining = false;
+  if (S.room !== room) {   // 待つ間に退室していたら、入り直した分を消す
+    if (res === 'ok') room.leave();
+    return;
+  }
+  S.lost = res !== 'ok';
+  paintLink([]);
+  if (S.lost) return;
+  toast('通信が切れていましたが、会議に戻りました');
+  showShareAgain();
+}
+// 共有しているのに、部屋では共有なしになっていたら（通信が切れた間に、ほかの人が消した）、書き直す
+function showShareAgain() {
+  if (S.share && !S.state.sharer) S.room.setState(Object.assign({ sharer: S.myId, shareSound: S.share.stream.getAudioTracks().length > 0 }, shareLayoutPatch()), true);
+}
+
 function onMembers(m) {
+  if (!S.room) return;   // 退室したあとに届いた分
   S.members = m;
+  if (!m[S.myId]) rejoin();
   const ids = Object.keys(m);
   if (S.mesh) S.mesh.sync(ids);
   ids.forEach((id) => {
@@ -406,19 +621,39 @@ function onMembers(m) {
   const starts = ids.map((id) => m[id] && m[id].joinedAt).filter(Boolean);
   if (starts.length) S.meetStart = Math.min(...starts);
   // 画面共有していた人がいなくなったら、共有の印を消す
-  if (S.state.sharer && !m[S.state.sharer]) S.room.setState(Object.assign({ sharer: null }, shareRestorePatch()));
+  if (S.state.sharer && !m[S.state.sharer]) S.room.clearShare(S.state.sharer, shareRestorePatch);
   // BGM を流していた人がいなくなったら、BGM を終える
-  if (S.state.bgm && !m[S.state.bgm.owner]) S.room.setState({ bgm: null });
+  if (S.state.bgm && !m[S.state.bgm.owner]) S.room.setState({ bgm: null }, true);
+  paintUsed(m);
   paintBgm();
+  paintOthersRec();
   paintBarInfo();
   paintPeople();
   placeMeIfNeeded();
 }
 
+// つながっていない相手がいるあいだ、舞台の上に知らせる（録画には映らない）
+function paintLink(ids) {
+  const el = $('#linkpill');
+  if (!el) return;
+  if (S.lost) {
+    el.hidden = false;
+    el.textContent = '通信が切れて、会議から外れました。入り直してください。';
+    return;
+  }
+  const names = ids.filter((id) => S.members[id]).map((id) => `${personName(id)}さん`);
+  el.hidden = !names.length;
+  if (names.length) el.textContent = `${names.join('・')}とつながっていません。つなぎ直しています。続くときは、入り直してください。`;
+}
+
 function onStateChange() {
   const st = S.state;
-  if (S.share && st.sharer && st.sharer !== S.myId) stopShare(true);
+  if (S.share && st.sharer === S.myId) S.share.seen = true;
+  else if (S.share && S.share.seen && st.sharer) shareTaken(st.sharer);   // 自分の分がまだ届いていないあいだは待つ
+  if (takeOver && !otherSharer()) takeOver(true);
+  paintShareDialog();
   syncBgm();
+  paintShare();
   paintBar();
   paintEditHits();
   paintPeople();
@@ -427,6 +662,51 @@ function onStateChange() {
   placeMeIfNeeded();
 }
 
+// 部屋に書けなかった時: 知らせて、画面を部屋の実際の状態に合わせる
+async function onStateFail(patch) {
+  const names = { topic: 'お題', show: '番組名', sharer: '画面共有', bgm: 'BGM ' };
+  const k = Object.keys(names).find((x) => x in patch);
+  toast(`${k ? names[k] : '並びと大きさ'}を反映できませんでした。通信の具合を確かめて、もう一度お試しください。`, 8000);
+  const room = S.room, st = await room.getState().catch(() => undefined);
+  if (st === undefined || S.room !== room) return;
+  S.state = st || {};
+  onStateChange();
+}
+// 共有・BGM の印が、もういない人の物か、自分の物で終わっているのに残っていたら（会議に入った時・消す書き込みが失敗した時）、片付ける
+function tidyRoom() {
+  if (S.screen !== 'meet' || !S.room || !S.members[S.myId]) return;
+  const st = S.state;
+  const gone = (id, on) => !S.members[id] || (id === S.myId && !on);
+  if (st.sharer && gone(st.sharer, S.share)) S.room.clearShare(st.sharer, shareRestorePatch);
+  if (S.share && S.share.seen) showShareAgain();   // 始めた時の書き込みが届くまでは待つ
+  if (st.bgm && gone(st.bgm.owner, S.bgm)) S.room.setState({ bgm: null }, true);
+  markRec();
+  placeMeIfNeeded();
+}
+setInterval(tidyRoom, 2000);
+// 入っている事を BEAT おきに知らせ、急に落ちた人（ページが落ちた・端末の電源が切れたなど）を名簿から外す。
+// 部屋の知らせが止まっていても、直につながって動きが届いている人は外さない
+let pulseAt = 0;
+function pulse() {
+  const now = performance.now();
+  if (S.screen !== 'meet' || !S.room || now - pulseAt < BEAT) return;
+  pulseAt = now;
+  S.room.beat();
+  S.room.silent(S.members, roomNow()).forEach((id) => {
+    const r = S.remote.get(id);
+    if (S.members[id] && !(r && r.at && now - r.at < GONE)) S.room.drop(id);
+  });
+}
+setInterval(pulse, 1000);
+
+// 相手ごとに、受ける弾幕は1秒に DM_RATE 件まで。越えた分は捨てる
+const DM_RATE = 20;
+function dmPass(r, now) {
+  r.dms = (r.dms || []).filter((t) => now - t < 1000);
+  if (r.dms.length >= DM_RATE) return false;
+  r.dms.push(now);
+  return true;
+}
 function onPeerData(id, m) {
   const r = S.remote.get(id);
   if (!r) return;
@@ -442,7 +722,7 @@ function onPeerData(id, m) {
     onCaption(id, String(m.id || ''), String(m.text || '').slice(0, 400), !!m.final);
   } else if (m.t === 'dm') {
     const d = cleanDanmaku(m);
-    if (d) S.danmaku.add(d, colorOf(id));
+    if (d && dmPass(r, now)) S.danmaku.add(d, colorOf(id));
   } else if (m.t === 'drag' && typeof m.id === 'string') {
     const q = cleanPos({ x: m.x, y: m.y });
     if (q) liveDrags.set(m.id, { x: q.x, y: q.y, on: !!m.on, at: now });
@@ -474,6 +754,7 @@ function liveModel(now) {
 }
 
 function onPeerTrack(id, track, stream) {
+  if (!S.media) return;   // 退室したあとに届いた分
   const r = S.remote.get(id) || {};
   if (!S.remote.has(id)) S.remote.set(id, Object.assign(r, { st: { mouth: 0 }, mic: true, lv: 0, at: 0, talkAt: 0 }));
   if (track.kind === 'audio') {
@@ -516,13 +797,15 @@ function personName(id) {
   return (S.members[id] && S.members[id].name) || '';
 }
 
+// その人の大きさ。決めていない人は「大」。画面共有中に入った人は、ほかの人と同じ「小」（画面にかぶさらないように）
+function sizeOf(id) { return (S.state.sizes || {})[id] || (S.state.sharer ? 'S' : 'L'); }
+
 function buildModel(now, key) {
-  const sizes = S.state.sizes || {};
   const people = orderedIds().map((id) => {
     if (id === S.myId) {
       return {
         id, name: S.name, char: S.char, color: charOf(S.char).bg, art: S.myArt || S.arts[S.char], st: S.myState,
-        mic: S.media.micOn, talking: S.media.micOn && now - S.myTalkAt < 350, lv: S.lastRms, size: sizes[id] || 'L'
+        mic: S.media.micOn, talking: S.media.micOn && now - S.myTalkAt < 350, lv: S.lastRms, size: sizeOf(id)
       };
     }
     const r = S.remote.get(id) || { st: {}, mic: true };
@@ -530,7 +813,7 @@ function buildModel(now, key) {
     const fresh = now - (r.at || 0) < 2000;
     return {
       id, name: personName(id), char: ch, color: charOf(ch).bg, art: S.arts[ch], st: fresh ? r.st : Object.assign({}, r.st, { mouth: 0 }),
-      mic: r.mic !== false, talking: fresh && r.mic !== false && now - (r.talkAt || 0) < 350, lv: r.lv || 0, size: sizes[id] || 'L'
+      mic: r.mic !== false, talking: fresh && r.mic !== false && now - (r.talkAt || 0) < 350, lv: r.lv || 0, size: sizeOf(id)
     };
   });
   // 話す人を大きく: いま話している人に、少し間をおいて切り替える
@@ -559,7 +842,7 @@ function buildModel(now, key) {
   return {
     key, people, share, speakerId: S.speakerId,
     topic: S.state.topic || '', show: S.state.show || SHOW_DEFAULT, caps, captionsOn: S.captionsOn, live: liveModel(now),
-    pos: posMap(), z: S.state.z || {}, danmaku: S.danmaku
+    pos: shownPos(), z: S.state.z || {}, danmaku: S.danmaku
   };
 }
 
@@ -573,6 +856,7 @@ function ctl(id, ic, label, cls = '') {
 function showMeeting() {
   S.screen = 'meet';
   document.body.classList.add('meeting');
+  document.documentElement.classList.add('meeting');
   app.innerHTML = `<div class="meet">
     <div class="stagebox" id="stagebox"><div class="stagewrap" id="stagewrap">
       <canvas id="stage" width="${W}" height="${H}"></canvas>
@@ -584,31 +868,35 @@ function showMeeting() {
         <div class="toast2" id="dragtoast" hidden>${icon('info')}置き場所は全員に反映されます</div>
         <div class="frame"></div>
       </div>
-    </div></div>
+    </div><div class="linkpill" id="linkpill" role="status" hidden></div></div>
     <div class="dm" id="dm" role="group" aria-label="弾幕" hidden>
       <div class="dm-row"><input class="input" id="dm-in" maxlength="${DM_MAX}" placeholder="流す字" aria-label="流す字" autocomplete="off" enterkeyhint="send">
         <button type="button" class="btn pri" id="dm-go">送る</button></div>
+      <button type="button" class="btn" id="dm-fold"></button>
       <div class="dm-row">${DM_PRESETS.map((t) => `<button type="button" class="btn" data-dt="${esc(t)}">${esc(t)}</button>`).join('')}</div>
-      <div class="dm-kinds" role="group" aria-label="種類">${DM_KINDS.map((k) => `<button type="button" data-dk="${k.id}">${k.label}</button>`).join('')}</div>
+      <div class="dm-row dm-how"><span id="dm-how">出し方</span><div class="dm-kinds" role="group" aria-labelledby="dm-how">${DM_KINDS.map((k) => `<button type="button" data-dk="${k.id}">${k.label}</button>`).join('')}</div></div>
     </div>
+    <div class="capbox" id="capbox" hidden></div>
     <div class="people" id="people"></div>
     <div class="bar" id="bar">
       <div class="outnote"><div class="k"><i></i>ここより上が録画される範囲（1920×1080）</div><div>この操作バーは録画に映りません</div></div>
       ${ctl('c-mic', icon('mic'), 'マイク オン', 'on')}
-      ${ctl('c-swap', icon('swap'), 'キャラを替える')}
-      ${CAN_SHARE ? ctl('c-share', icon('share'), '画面共有') : ''}
+      ${ctl('c-swap', icon('swap'), 'キャラを<wbr>替える')}
+      ${CAN_SHARE ? ctl('c-share', icon('share'), '画面<wbr>共有') : ''}
       ${ctl('c-save', icon('save'), '文字起こし<wbr>を保存')}
       ${ctl('c-rec', '<span class="recdot"></span>', '録画')}
       ${ctl('c-echo', icon('echo'), 'エコー')}
       ${ctl('c-bgm', MUSIC_SVG, 'BGM')}
       ${ctl('c-se', SE_SVG, '効果音')}
       ${ctl('c-dm', DM_SVG, '弾幕')}
-      ${ctl('c-snd', icon('sliders'), '音の設定')}
+      ${ctl('c-snd', icon('sliders'), '音の<wbr>設定')}
+      ${ctl('c-url', icon('copy'), 'URL を<wbr>コピー')}
       <div class="sep"></div>
       ${ctl('c-leave', icon('leave'), '退室', 'leave')}
-      <div class="bgmpill" id="bgmpill" hidden></div>
-      <div class="outright"><span class="recpill" id="recpill" hidden><i></i><span id="reclbl">録画中</span> <b id="rectime">0:00</b></span>
-        <span>${icon('clock')}<b id="elapsed" style="font-weight:500">0:00</b></span><span>${icon('user')}<b id="count" style="font-weight:500">1人</b></span></div>
+      <div class="echotip" id="echotip" role="status" hidden>押している間だけ響きます</div>
+      <div class="pills"><div class="recpill" id="othersrec" role="status" hidden><i></i><span></span></div><div class="bgmpill" id="sharepill" hidden></div><div class="bgmpill" id="bgmpill" hidden></div></div>
+      <div class="outright" id="outright"><span class="recpill" id="recpill" hidden><i></i><span id="reclbl">録画中</span> <b id="rectime">0:00</b></span>
+        <span class="oinfo"><span>${icon('clock')}<b class="elapsed" id="elapsed">${elapsedText()}</b></span><span>${icon('user')}<b id="count">1人</b></span></span></div>
     </div>
   </div>`;
   stageCtx = $('#stage').getContext('2d');
@@ -616,12 +904,13 @@ function showMeeting() {
   window.addEventListener('resize', fitStage);
   $('#c-mic').addEventListener('click', toggleMic);
   $('#c-swap').addEventListener('click', () => openVoiceDialog(true));
-  if (CAN_SHARE) $('#c-share').addEventListener('click', () => (S.share ? stopShare() : startShare()));
-  $('#c-save').addEventListener('click', () => { if (!saveTranscript()) toast('まだ発言がありません'); });
-  $('#c-rec').addEventListener('click', () => (S.rec ? stopRec() : openRecDialog()));
+  if (CAN_SHARE) $('#c-share').addEventListener('click', () => { if (S.share) stopShare(); else if (!picking) openShareDialog(); });
+  $('#c-save').addEventListener('click', () => { const n = saveTranscript(); if (n) toastSaved([n]); else toast('まだ発言がありません'); });
+  $('#c-rec').addEventListener('click', () => (S.rec ? stopRec().then((n) => toastSaved(n ? [n] : [])) : openRecDialog()));
   $('#c-bgm').addEventListener('click', openBgmDialog);
   $('#c-se').addEventListener('click', openSeDialog);
   $('#c-snd').addEventListener('click', openSoundDialog);
+  $('#c-url').addEventListener('click', copyRoomUrl);
   $('#c-leave').addEventListener('click', askLeave);
   setupEchoButton();
   setupDanmaku();
@@ -630,16 +919,57 @@ function showMeeting() {
   dbg('sr', recog ? '動作中' : '-');
   paintBar();
   paintBarInfo();
+  paintOthersRec();
+  paintShare();
   paintEditHits();
   paintPeople();
 }
 
+// 携帯: 今の字幕を、読める大きさで舞台の下に出す（舞台の中の字幕は、縮んで読めないため）。新しい順に2人まで
+let capShown = null;
+function paintCaps() {
+  const el = $('#capbox');
+  if (!el) return;
+  const now = performance.now();
+  const list = phoneMQ.matches && S.captionsOn
+    ? Array.from(S.caps).filter(([, c]) => now - c.at < (c.final ? 4000 : 9000)).sort((a, b) => a[1].at - b[1].at).slice(-2) : null;
+  const html = !list ? '' : list.length
+    ? list.map(([who, c]) => `<div class="cap-r"><b style="border-color:${c.color}">${esc(personName(who))}</b><div class="cap-t"><span>${esc(c.text)}</span></div></div>`).join('')
+    : '<div class="cap-none">話すと、ここに字幕が出ます</div>';
+  if (html === capShown) return;
+  capShown = html;
+  el.hidden = !html;
+  el.classList.toggle('off', !!list && !list.length);
+  el.classList.toggle('two', !!list && list.length > 1);
+  el.innerHTML = html;
+}
+
+// 仲間を呼ぶための URL をコピーする
+async function copyRoomUrl() {
+  try {
+    await navigator.clipboard.writeText(roomUrl(S.roomId));
+    toast(`URL をコピーしました。いっしょに話す人に送ってください。${URL_DAYS}（${URL_KEEP}）。`, 7000);
+  } catch (e) { toast(`コピーできませんでした。この URL を送ってください（${URL_DAYS}。${URL_KEEP}）：${roomUrl(S.roomId)}`, 15000); }
+}
+
 // 「エコー」ボタン: 押しているあいだだけ、声にディレイ＋リバーブを重ねる（響きは管理画面で決める）
 function setupEchoButton() {
-  const b = $('#c-echo');
-  let held = false;
+  const b = $('#c-echo'), tip = $('#echotip'), bar = $('#bar');
+  let held = false, tipTimer = 0;
+  // 使い方の説明を、ボタンのすぐ上に出す（マウスを合わせている間と、押してから3秒）
+  const showTip = (ms) => {
+    clearTimeout(tipTimer);
+    tip.hidden = false;
+    const r = b.getBoundingClientRect(), q = bar.getBoundingClientRect(), w = tip.offsetWidth;
+    tip.style.left = `${Math.min(q.width - w - 8, Math.max(8, r.left - q.left + (r.width - w) / 2))}px`;
+    tip.style.bottom = `${q.bottom - r.top + 6}px`;
+    if (ms) tipTimer = setTimeout(() => { tip.hidden = true; }, ms);
+  };
+  b.addEventListener('mouseenter', () => showTip(0));
+  b.addEventListener('mouseleave', () => { clearTimeout(tipTimer); tip.hidden = true; });
   const on = (ev) => {
     if (ev.cancelable) ev.preventDefault();   // 長押しで文字が選ばれたり、メニューが出たりしないように
+    showTip(ev.type === 'touchstart' ? 3000 : 0);
     if (held || !S.media) return;
     held = true;
     S.media.setHoldEcho(true, S.defaults && S.defaults._echoButton);
@@ -673,20 +1003,41 @@ function setCtl(id, label, cls, ic) {
   const b = $(`#${id}`);
   if (!b) return;
   b.className = `ctl ${cls || ''}`;
-  b.lastElementChild.textContent = label;
+  if (b.lastElementChild.innerHTML !== label) b.lastElementChild.innerHTML = label;   // label は決まった字だけ（折り返す場所の <wbr> を含む）
   if (ic) b.firstElementChild.innerHTML = ic;
 }
 function paintBar() {
   if (S.screen !== 'meet') return;
   const on = S.media.micOn;
   setCtl('c-mic', on ? 'マイク オン' : 'マイク オフ', on ? 'on' : 'off', icon(on ? 'mic' : 'micoff'));
-  setCtl('c-share', S.share ? '共有を止める' : '画面共有', S.share ? 'on' : '');
+  setCtl('c-share', S.share ? '共有を<wbr>止める' : '画面<wbr>共有', S.share ? 'on' : '');
   setCtl('c-cc', S.captionsOn ? '字幕 オン' : '字幕 オフ', S.captionsOn ? 'on' : '');
   const recWord = S.rec && S.rec.kind === 'audio' ? '録音中' : '録画中';
   setCtl('c-rec', S.rec ? recWord : '録画', S.rec ? 'recon' : '');
   $('#recpill').hidden = !S.rec;
   $('#reclbl').textContent = recWord;
   paintBgm();
+}
+function paintShare() {
+  const el = $('#sharepill');
+  if (!el) return;
+  el.hidden = !S.state.sharer || S.state.shareSound == null;
+  el.textContent = `画面共有：${S.state.shareSound ? '音あり' : '音なし'}`;
+}
+// 録画中（録音中）の印を、名簿の自分の行に出す・消す（落ちた時や退室した時は、行と一緒に消える）。書けなかった分は tidyRoom が書き直す
+function markRec() {
+  const me = S.members[S.myId], want = S.rec ? S.rec.kind : null;
+  if (S.room && me && (me.rec || null) !== want) S.room.updateMe({ rec: want });
+}
+// ほかの人が録画している事を知らせる（録画には映らない）
+function paintOthersRec() {
+  const el = $('#othersrec');
+  if (!el) return;
+  const who = (audio) => orderedIds().filter((id) => id !== S.myId && S.members[id].rec && (S.members[id].rec === 'audio') === audio).map((id) => `${personName(id)}さん`).join('・');
+  const v = who(false), a = who(true);
+  const t = [v && `録画中：${v}`, a && `録音中：${a}`].filter(Boolean).join('　');
+  el.hidden = !t;
+  if (el.lastElementChild.textContent !== t) el.lastElementChild.textContent = t;
 }
 function paintBarInfo() {
   const c = $('#count');
@@ -712,9 +1063,8 @@ function paintEditHits() {
   let html = `<div class="edit-hit" data-edit="show" title="クリックして番組名を書き換える" style="left:96px;top:90px;width:${sw + 8}px;height:58px;border-radius:14px"></div>`;
   if (!st.sharer) {
     if (st.topic) {
-      measureCtx.letterSpacing = '0px';
-      const tw = 68 + measureCtx.measureText(`お題：${st.topic}`).width;
-      html += `<div class="edit-hit" data-edit="topic" title="クリックしてお題を書き換える" style="left:${960 - tw / 2}px;top:92px;width:${tw}px;height:60px"></div>`;
+      const b = topicBox(measureCtx, show, st.topic);
+      html += `<div class="edit-hit" data-edit="topic" title="クリックしてお題を書き換える" style="left:${b.x}px;top:${b.y}px;width:${b.w}px;height:${b.h}px"></div>`;
     } else {
       html += '<div class="topic-empty" data-edit="topic" title="お題は録画にも映ります">＋ お題を入れる</div>';
     }
@@ -746,6 +1096,7 @@ function startInlineEdit(kind) {
     else S.room.setState({ show: v || SHOW_DEFAULT });
   };
   inp.addEventListener('keydown', (ev) => {
+    if (ev.isComposing || ev.keyCode === 229) return;   // 変換を決める Enter・変換をやめる Esc では閉じない
     if (ev.key === 'Enter') finish(true);
     else if (ev.key === 'Escape') { ev.stopPropagation(); finish(false); }
   });
@@ -778,6 +1129,15 @@ function posMap() {
   const out = {};
   if (p && typeof p === 'object') Object.keys(p).forEach((id) => { const q = cleanPos(p[id]); if (q) out[id] = q; });
   return out;
+}
+// 画面に出す置き場所。画面共有中に入った人は、自分の場所を書き終えるまでも、下の両わきの空いている所に出す
+// （同時に入った人どうしは、並びの順に分け合う。どの画面でも同じ場所になる）
+function shownPos() {
+  const pos = posMap();
+  if (!S.state.sharer || !Object.keys(pos).length) return pos;
+  const free = Array.from({ length: MAX_MEMBERS }, (_, i) => shareSpot(i)).filter((s) => !Object.values(pos).some((q) => Math.abs(q.x - s.x) < 0.04 && q.y > 0.7));
+  orderedIds().filter((id) => !pos[id]).forEach((id, i) => { if (free[i]) pos[id] = free[i]; });
+  return pos;
 }
 function freeOn() { return Object.keys(posMap()).length > 0; }
 // 動かした場所を、全員に。初めて動かしたときは、ほかの人も今の場所のまま残す
@@ -815,13 +1175,20 @@ function placeMeIfNeeded() {
   if (!S.room || S.screen !== 'meet' || autoPlaced) return;
   const pos = posMap();
   if (!freeOn() || pos[S.myId]) return;
-  const sizes = S.state.sizes || {};
-  const people = orderedIds().map((id) => ({ id, size: sizes[id] || 'L' }));
+  if (S.state.sharer && !S.members[S.myId]) return;   // 名簿が届いてから
+  const at = shownPos()[S.myId];
+  if (at) {
+    autoPlaced = true;
+    putMe(at);
+    return;
+  }
+  const people = orderedIds().map((id) => ({ id, size: sizeOf(id) }));
   const L = computeLayout(people, pos).get(S.myId);
   if (!L) return;
   autoPlaced = true;
-  S.room.setState({ [`pos/${S.myId}`]: { x: L.x / W, y: (H - L.bottom) / H } });
+  putMe({ x: L.x / W, y: (H - L.bottom) / H });
 }
+function putMe(q) { S.room.setState({ [`pos/${S.myId}`]: q }, true).then((ok) => { if (!ok) autoPlaced = false; }); }
 function nearestSlot(pt, exceptId) {
   let best = null, bestD = Infinity;
   S.stage.anim.forEach((a, id) => {
@@ -840,7 +1207,7 @@ function showHover(id) {
   const L = a.target, h = L.w * 0.5625;
   hov.style.left = `${L.x}px`;
   hov.style.top = `${H - L.bottom - h + h * 0.06}px`;
-  const size = (S.state.sizes || {})[id] || 'L';
+  const size = sizeOf(id);
   $$('#seg button').forEach((b) => b.classList.toggle('on', b.dataset.size === size));
   $('#b-reset-pos').hidden = !freeOn();
   hov.hidden = false;
@@ -877,7 +1244,7 @@ function setupStagePointer() {
     if (!drag) return false;
     drag.px = pt.x; drag.py = pt.y;
     drag.ax = Math.min(POS_X[1] * W, Math.max(POS_X[0] * W, pt.x - drag.gx));
-    drag.ay = Math.min(POS_Y[1] * H, Math.max(POS_Y[0] * H, pt.y - drag.gy));
+    drag.ay = Math.min(H - lowest(SIZE_W[sizeOf(drag.id)] || SIZE_W.L), Math.max(POS_Y[0] * H, pt.y - drag.gy));   // 顔が見える所まで
     sendDrag(drag, true);
     const t = $('#dragtoast');
     t.hidden = false;
@@ -961,15 +1328,28 @@ function setupStagePointer() {
 
 // ---- 指で触る端末の操作: 参加者ごとの大きさ・並び（縦向きは画面の下の欄、横向きは人に触れると窓で出る） ----
 function setSize(id, z) { S.room.setState({ [`sizes/${id}`]: z }); }
+// 舞台の上の置き場所（id → { x, w, bottom }）と、左から並べた id。欄の並びは、舞台の左からの順に合わせる
+function places() { return computeLayout(orderedIds().map((id) => ({ id, size: sizeOf(id) })), shownPos()); }
+function rowIds() { const at = places(); return Array.from(at.keys()).sort((a, b) => at.get(a).x - at.get(b).x); }
+// となりの人と入れ替える。ドラッグで動かしたあと（画面共有中も）は、2人の置き場所も入れ替える
 function movePerson(id, dir) {
-  const ord = orderedIds();
-  const i = ord.indexOf(id), j = i + dir;
-  if (i < 0 || j < 0 || j >= ord.length) return;
-  [ord[i], ord[j]] = [ord[j], ord[i]];
-  S.room.setState({ order: ord });
+  const row = rowIds();
+  const i = row.indexOf(id), j = i + dir;
+  if (i < 0 || j < 0 || j >= row.length) return;
+  const other = row[j], patch = {};
+  if (freeOn()) {
+    const at = places(), spot = (k) => cleanPos({ x: at.get(k).x / W, y: (H - at.get(k).bottom) / H });
+    patch[`pos/${id}`] = spot(other);
+    patch[`pos/${other}`] = spot(id);
+  }
+  const ord = S.state.sharer ? orderedIds() : row;   // 共有中の置き場所は並びの順と違うので、並びの中の2人だけを入れ替える
+  const a = ord.indexOf(id), b = ord.indexOf(other);
+  [ord[a], ord[b]] = [ord[b], ord[a]];
+  patch.order = ord;
+  S.room.setState(patch);
 }
 function personCtl(id, i, n) {
-  const size = (S.state.sizes || {})[id] || 'L';
+  const size = sizeOf(id);
   return `<div class="pc-seg" role="group" aria-label="大きさ">${['L', 'M', 'S'].map((z) => `<button type="button" data-id="${esc(id)}" data-size="${z}" class="${z === size ? 'on' : ''}" aria-pressed="${z === size}">${SIZE_LABEL[z]}</button>`).join('')}</div>
     <div class="pc-mv"><button type="button" data-id="${esc(id)}" data-move="-1" aria-label="左へ" ${i === 0 ? 'disabled' : ''}>${icon('arrow')}</button><button type="button" data-id="${esc(id)}" data-move="1" aria-label="右へ" ${i === n - 1 ? 'disabled' : ''}>${icon('arrow')}</button></div>`;
 }
@@ -981,14 +1361,16 @@ function onPersonCtl(ev) {
   else if (b.dataset.edit) editDialog(b.dataset.edit);
   else if (b.hasAttribute('data-reset')) resetLayout();
 }
-function setupPeople() { $('#people').addEventListener('click', onPersonCtl); }
+function setupPeople() {
+  $('#people').addEventListener('click', (ev) => { if (ev.target.closest('[data-url]')) copyRoomUrl(); else onPersonCtl(ev); });
+}
 function paintPeople() {
   const box = $('#people');
   if (!box || S.screen !== 'meet') return;
-  const ids = orderedIds();
+  const ids = rowIds();
   const note = freeOn() ? '舞台の上のキャラは、ドラッグで好きな場所に置けます。「並べ直す」で横一列に戻ります' : '並びと大きさは全員に反映されます。舞台の上のキャラは、ドラッグで好きな場所に置けます';
-  box.innerHTML = `<div class="pp-h"><span>参加者 ${ids.length}人</span>
-      <span class="pp-ed">${freeOn() ? '<button type="button" data-id="-" data-reset>並べ直す</button>' : ''}<button type="button" data-id="-" data-edit="show">番組名</button><button type="button" data-id="-" data-edit="topic">お題</button></span></div>
+  box.innerHTML = `<div class="pp-h"><span class="pp-c"><span>参加者 ${ids.length}人</span><span>${icon('clock')}<b class="elapsed">${elapsedText()}</b></span></span>
+      <span class="pp-ed"><button type="button" data-url>URL をコピー</button>${freeOn() ? '<button type="button" data-id="-" data-reset>並べ直す</button>' : ''}<button type="button" data-id="-" data-edit="show">番組名</button><button type="button" data-id="-" data-edit="topic">お題</button></span></div>
     ${ids.map((id, i) => `<div class="pp-r"><span class="pp-n">${esc(personName(id))}${id === S.myId ? '<i>あなた</i>' : ''}</span>${personCtl(id, i, ids.length)}</div>`).join('')}
     <div class="pp-note">${note}</div>`;
 }
@@ -1007,7 +1389,7 @@ function openPersonSheet(id) {
 function paintPersonSheet() {
   const box = $('#psheet');
   if (!box || !sheetId) return;
-  const ids = orderedIds();
+  const ids = rowIds();
   const i = ids.indexOf(sheetId);
   if (i < 0) { closeDialog(); return; }
   box.innerHTML = `<button type="button" class="x" aria-label="閉じる" id="b-px">${icon('close')}</button>
@@ -1138,20 +1520,73 @@ function onCaption(who, id, text, final) {
   }
 }
 
-function transcriptName() { return `キャラ会議_${ymd(Date.now())}.txt`; }
+function transcriptName() { return `meet'_${ymd(Date.now())}.txt`; }
 function transcriptText() {
-  const head = [`キャラ会議 文字起こし（${ymd(Date.now())}）`, S.state.topic ? `お題：${S.state.topic}` : '', ''].filter((x, i) => x || i === 2);
+  const head = [`meet' 文字起こし（${ymd(Date.now())}）`, S.state.topic ? `お題：${S.state.topic}` : '', ''].filter((x, i) => x || i === 2);
   return head.concat(S.transcript.map((l) => `${hhmm(l.t)}  ${l.name}：${l.text}`)).join('\r\n') + '\r\n';
 }
+// 保存したら、ファイル名を返す（発言が無ければ空）
 function saveTranscript() {
-  if (!S.transcript.length) return false;
-  download(new Blob(['﻿' + transcriptText()], { type: 'text/plain;charset=utf-8' }), transcriptName());
-  return true;
+  if (!S.transcript.length) return '';
+  const name = transcriptName();
+  download(new Blob(['﻿' + transcriptText()], { type: 'text/plain;charset=utf-8' }), name);
+  return name;
 }
+function toastSaved(names) { if (names.length) toast(`保存しました：${names.join('、')}`, 6000); }
 
 // ---------- 画面共有 ----------
-async function startShare() {
+// いま画面共有をしている、ほかの人（いなければ空）
+function otherSharer() { const id = S.state.sharer; return id && id !== S.myId && S.members[id] ? id : ''; }
+const takeTitle = (id) => `${esc(personName(id))}さんが共有中です。替わりますか`;
+const takeLead = (id) => `替わると、${esc(personName(id))}さんの画面共有は止まります。`;
+// 始める前に、音の入れ方を案内する（選ぶ窓はブラウザの物で、こちらからは音の有無を選べない）。だれかが共有中なら、替わるかを確かめる
+let shareAsk = '';   // 窓で、替わるかを確かめている相手
+function openShareDialog() {
+  const scrim = openDialog(`
+    <button type="button" class="x" aria-label="閉じる">${icon('close')}</button>
+    <h2 id="s-title"></h2>
+    <div class="lead" id="s-lead"></div>
+    <div class="snote"><b>音も入れるとき</b>次に出る窓で「タブ」を選び、「タブの音声も共有する」をオンにしてください。オフのままだと、音は相手にも録画にも入りません。</div>
+    <div class="acts"><button type="button" class="btn ghost" id="b-sclose"></button>
+      <button type="button" class="btn pri" id="b-sgo"></button></div>`);
+  $('#b-sclose', scrim).addEventListener('click', () => closeDialog());
+  $('#b-sgo', scrim).addEventListener('click', () => { closeDialog(); startShare(shareAsk); });
+  paintShareDialog();
+}
+function paintShareDialog() {
+  if (!$('#b-sgo')) return;
+  const id = shareAsk = otherSharer();
+  $('#s-title').innerHTML = id ? takeTitle(id) : '画面共有';
+  $('#s-lead').innerHTML = (id ? takeLead(id) : '') + '選んだ画面を、参加している全員に見せます。録画にも入ります。';
+  $('#b-sclose').textContent = id ? 'やめる' : '閉じる';
+  $('#b-sgo').textContent = id ? '替わって画面を選ぶ' : '画面を選ぶ';
+}
+// 画面を選んでいるあいだに、ほかの人が共有を始めていた時の確認。替わるなら true（待つ間に相手の共有が終わっても true）
+let takeOver = null;
+function askTakeOver(id) {
+  return new Promise((resolve) => {
+    const answer = takeOver = (yes) => { takeOver = null; resolve(yes); closeDialog(); };
+    const scrim = openDialog(`
+      <button type="button" class="x" aria-label="閉じる">${icon('close')}</button>
+      <h2>${takeTitle(id)}</h2>
+      <div class="lead">${takeLead(id)}</div>
+      <div class="acts"><button type="button" class="btn ghost" id="b-kno">やめる</button>
+        <button type="button" class="btn pri" id="b-kgo">替わる</button></div>`, () => { if (takeOver === answer) answer(false); });
+    $('#b-kno', scrim).addEventListener('click', () => closeDialog());
+    $('#b-kgo', scrim).addEventListener('click', () => answer(true));
+  });
+}
+// ほかの人の画面共有に替わった: 自分の共有を止めて、知らせる
+function shareTaken(id) {
+  stopShare(true);
+  toast(`${personName(id)}さんの画面共有に替わりました。あなたの共有は止まりました。`, 8000);
+}
+let picking = false;   // 画面を選ぶ窓を出している最中（そのあいだは、次の押しを受け付けない）
+// agreed: 替わると確かめてある相手
+async function startShare(agreed) {
+  if (picking || S.share) return;
   let stream;
+  picking = true;
   try {
     // 音も一緒に取る（音楽がこもらないように、声向けの加工は切る）。音を共有しない選び方なら映像だけになる
     stream = await navigator.mediaDevices.getDisplayMedia({
@@ -1159,41 +1594,53 @@ async function startShare() {
       audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false }
     });
   } catch (e) {
-    if (e && e.name !== 'NotAllowedError') toast('画面共有を始められませんでした');
+    if (e && e.name !== 'NotAllowedError' && S.room) toast('画面共有を始められませんでした');
     return;
-  }
+  } finally { picking = false; }
+  const other = S.room && otherSharer();
+  const go = !other || other === agreed || await askTakeOver(other);
   const track = stream.getVideoTracks()[0];
+  if (!go || !S.room || S.share || track.readyState === 'ended') { stream.getTracks().forEach((t) => t.stop()); return; }   // 選んでいる間に退室していた時なども、すぐ止める
   try { track.contentHint = 'detail'; } catch (e) { /* なし */ }  // 字の読みやすさを優先（動きより解像度）
   const video = document.createElement('video');
   video.muted = true; video.playsInline = true; video.srcObject = stream;
   video.play().catch(() => {});
-  S.share = { stream, track, video };
-  if (S.media) S.media.startShareAudio(stream);
+  const mine = S.share = { stream, track, video, seen: false };
+  const sound = !!(S.media && S.media.startShareAudio(stream));
   track.addEventListener('ended', () => stopShare());
   S.mesh.startShare(track, stream);
-  S.room.setState(Object.assign({ sharer: S.myId }, shareLayoutPatch()));
+  S.room.setState(Object.assign({ sharer: S.myId, shareSound: sound }, shareLayoutPatch()))
+    .then(async (ok) => {
+      if (S.share !== mine) return;
+      if (!ok) { stopShare(true); return; }   // 部屋に出せなかったら、取り込みも止める
+      // 同じ時にほかの人が始めて、後から書かれていたら、そちらに替わる
+      const cur = await S.room.getState('sharer').catch(() => undefined);
+      if (S.share !== mine || cur === undefined) return;
+      mine.seen = true;
+      if (cur && cur !== S.myId) shareTaken(cur);
+    });
+  if (!sound) toast('共有している画面の音は入っていません。入れるときは、共有を止めて、もう一度「画面共有」を押してください。', 8000);
   paintBar();
 }
 // 画面共有を始めたら: 全員を「小」にして、舞台の左下・右下へ（並びの順に 左の外・右の外・左の内・右の内…）。
 // 書くのは共有を始めた人だけ。前の置き場所・大きさ・重なりの順は shareSaved に1回だけ控える（すでにあれば控え直さない）
-function shareLayoutPatch() {
-  const ids = orderedIds();
+function shareSpot(i) {
   const vis = SIZE_W.S * 0.46;    // 「小」の絵のうち、キャラが写っている幅（stage.js の VIS と同じ割合）
   const M = 40, GAP = 10;          // 端からの余白・となりとのすきま
+  const k = Math.floor(i / 2);     // 外から何番目か
+  const x = i % 2 === 0 ? M + vis / 2 + k * (vis + GAP) : W - M - vis / 2 - k * (vis + GAP);
+  return { x: x / W, y: 1 };
+}
+function shareLayoutPatch() {
   const sizes = {}, pos = {};
-  ids.forEach((id, i) => {
-    sizes[id] = 'S';
-    const k = Math.floor(i / 2);   // 外から何番目か
-    const x = i % 2 === 0 ? M + vis / 2 + k * (vis + GAP) : W - M - vis / 2 - k * (vis + GAP);
-    pos[id] = { x: x / W, y: 1 };
-  });
+  orderedIds().forEach((id, i) => { sizes[id] = 'S'; pos[id] = shareSpot(i); });
   const patch = { sizes, pos };
   if (!S.state.shareSaved) patch.shareSaved = { has: true, pos: S.state.pos || null, sizes: S.state.sizes || null, z: S.state.z || null };
   return patch;
 }
 // 画面共有が終わったら: 控えておいた置き場所・大きさ・重なりの順に戻す（共有中に入った人は、空き場所に置かれる）
-function shareRestorePatch() {
-  const sv = S.state.shareSaved;
+function shareRestorePatch(st = S.state) {
+  const sv = st.shareSaved;
   if (!sv) return {};
   return { pos: sv.pos || null, sizes: sv.sizes || null, z: sv.z || null, shareSaved: null };
 }
@@ -1204,7 +1651,7 @@ function stopShare(byOther) {
   S.mesh.stopShare();
   if (S.media) S.media.stopShareAudio();
   s.stream.getTracks().forEach((t) => t.stop());
-  if (!byOther && S.state.sharer === S.myId) S.room.setState(Object.assign({ sharer: null }, shareRestorePatch()));
+  if (!byOther && S.state.sharer === S.myId) S.room.setState(Object.assign({ sharer: null }, shareRestorePatch()), true);
   paintBar();
 }
 
@@ -1220,12 +1667,12 @@ const REC_SIZES = [
 ];
 const REC_ABPS = 128000;
 const REC_AUDIO_MB = '60';
-// ファイルの種類。この端末の MediaRecorder が撮れると答えたものだけを出す（iPhone は MP4 だけのことが多い）
+// ファイルの種類。この端末の MediaRecorder が撮れると答えたものだけを出す（iPhone は MP4 だけのことが多い）。初めは、出せる中のいちばん上
 const REC_TYPES = {
   video: [
+    { id: 'mp4', label: 'MP4（H.264）', ext: 'mp4', mimes: ['video/mp4;codecs=avc1.42E01F,mp4a.40.2', 'video/mp4;codecs=avc1,mp4a.40.2', 'video/mp4'] },
     { id: 'vp9', label: 'WebM（VP9）', ext: 'webm', mimes: ['video/webm;codecs=vp9,opus'] },
-    { id: 'vp8', label: 'WebM（VP8）', ext: 'webm', mimes: ['video/webm;codecs=vp8,opus', 'video/webm'] },
-    { id: 'mp4', label: 'MP4（H.264）', ext: 'mp4', mimes: ['video/mp4;codecs=avc1.42E01F,mp4a.40.2', 'video/mp4;codecs=avc1,mp4a.40.2', 'video/mp4'] }
+    { id: 'vp8', label: 'WebM（VP8）', ext: 'webm', mimes: ['video/webm;codecs=vp8,opus', 'video/webm'] }
   ],
   audio: [
     { id: 'opus', label: 'WebM（Opus）', ext: 'webm', mimes: ['audio/webm;codecs=opus', 'audio/webm'] },
@@ -1236,8 +1683,14 @@ function recTypes(kind) {
   const ok = (m) => { try { return MediaRecorder.isTypeSupported(m); } catch (e) { return false; } };
   return REC_TYPES[kind].map((t) => Object.assign({}, t, { mime: t.mimes.find(ok) })).filter((t) => t.mime);
 }
-function recSaved() { try { return JSON.parse(localStorage.getItem('ck-rec') || '{}') || {}; } catch (e) { return {}; } }
-function recRemember(o) { try { localStorage.setItem('ck-rec', JSON.stringify(o)); } catch (e) { /* なし */ } }
+// v: 覚え方の版。前の版（v なし）の vp9 は、選んだ物でなく初めの種類だった物が多いので、今の初めの種類（MP4）にする
+function recSaved() {
+  let o = {};
+  try { o = JSON.parse(localStorage.getItem('ck-rec') || '{}') || {}; } catch (e) { /* なし */ }
+  if (o.v !== 2 && o.video === 'vp9') delete o.video;
+  return o;
+}
+function recRemember(o) { setPref('ck-rec', JSON.stringify(Object.assign({ v: 2 }, o))); }
 // 前回の選び方（撮れない組み合わせなら、撮れるものに直す）
 function recChoice(saved) {
   const types = { video: recTypes('video'), audio: recTypes('audio') };
@@ -1317,33 +1770,66 @@ function startRec(opt) {
   const ro = { mimeType: opt.mime, audioBitsPerSecond: REC_ABPS };
   if (video) ro.videoBitsPerSecond = opt.vbps;
   let mr;
-  try { mr = new MediaRecorder(new MediaStream(tracks), ro); } catch (e) {
+  const chunks = [];
+  try {
+    mr = new MediaRecorder(new MediaStream(tracks), ro);
+    mr.ondataavailable = (ev) => { if (ev.data && ev.data.size) chunks.push(ev.data); };
+    mr.start(1000);
+  } catch (e) {
+    console.warn(e);
+    S.rec = null;
     recCanvas = null; recCtx = null;
     toast(video ? '録画を始められませんでした' : '録音を始められませんでした');
     return;
   }
-  const chunks = [];
-  mr.ondataavailable = (ev) => { if (ev.data && ev.data.size) chunks.push(ev.data); };
-  S.rec = { mr, chunks, start: Date.now(), mimeType: mr.mimeType || opt.mime, ext: opt.ext, kind: opt.kind, w: opt.w, h: opt.h };
-  mr.start(1000);
+  const rec = S.rec = { mr, chunks, start: Date.now(), mimeType: mr.mimeType || opt.mime, ext: opt.ext, kind: opt.kind, w: opt.w, h: opt.h, opt };
+  mr.onstop = () => { rec.ended = true; if (S.rec === rec) recBroke(rec); };   // こちらが止めていないのに止まった
+  markRec();
   paintBar();
   toast(video ? '録画を始めました。止めると、録画のファイルを保存します' : '録音を始めました。止めると、録音のファイルを保存します');
 }
+// 録画が自分で止まった時（MP4 は、絵を作る部品が落ちると止まる）: そこまでを保存して、続きを新しいファイルに録る。
+// 続きは、録れるなら WebM にする（部品が落ちても止まらない）。始めてすぐ止まった時は、くり返さない。続きを録るのは REDO_MAX 回まで
+const REDO_MAX = 3;
+async function recBroke(rec) {
+  const long = Date.now() - rec.start > 3000;
+  const name = await stopRec();
+  if (!name || !long || S.rec || !S.room) return;
+  const redo = (rec.opt.redo || 0) + 1;
+  if (redo > REDO_MAX) {
+    toast(rec.kind === 'audio' ? '録音が何度も止まったため、続きは録音していません。ここまでの分は保存しました。' : '録画が何度も止まったため、続きは録画していません。ここまでの分は保存しました。', 8000);
+    return;
+  }
+  const t = rec.kind === 'video' && recTypes('video').find((x) => x.ext === 'webm');
+  startRec(Object.assign({}, rec.opt, { redo }, t ? { mime: t.mime, ext: t.ext } : {}));
+  if (S.rec) toast(rec.kind === 'audio' ? '録音が途中で止まりました。ここまでを保存して、続きを録音しています。' : '録画が途中で止まりました。ここまでを保存して、続きを録画しています。', 8000);
+}
+// 止めて保存し、ファイル名を返す（保存できなければ空）。止まった返事が来ない時は、STOP_WAIT だけ待って、そこまでの分を保存する
+const STOP_WAIT = 8000;
 function stopRec() {
   const rec = S.rec;
-  if (!rec) return Promise.resolve();
+  if (!rec) return Promise.resolve('');
   S.rec = null;
+  markRec();
   paintBar();
   return new Promise((resolve) => {
-    rec.mr.onstop = () => {
+    let saved = false;
+    const done = () => {
+      if (saved) return;
+      saved = true;
       const blob = new Blob(rec.chunks, { type: rec.mimeType.split(';')[0] });
       const d = new Date(rec.start);
-      download(blob, `キャラ会議_${ymd(rec.start)}_${pad2(d.getHours())}${pad2(d.getMinutes())}.${rec.ext}`);
+      const name = blob.size ? `meet'_${ymd(rec.start)}_${pad2(d.getHours())}${pad2(d.getMinutes())}.${rec.ext}` : '';
+      if (!name) toast(rec.kind === 'audio' ? '録音できませんでした。もう一度、録音してください。' : '録画できませんでした。もう一度、録画してください。', 8000);
+      else download(blob, name);
       if (DEBUG) window.__lastRecording = { size: blob.size, type: rec.mimeType, ms: Date.now() - rec.start, kind: rec.kind, w: rec.w, h: rec.h, blob };
       recCanvas = null; recCtx = null;
-      resolve();
+      resolve(name);
     };
-    try { rec.mr.stop(); } catch (e) { resolve(); }
+    if (rec.ended || rec.mr.state === 'inactive') { done(); return; }   // 途中で止まっていた時も、そこまでの分を保存する
+    rec.mr.onstop = done;
+    setTimeout(done, STOP_WAIT);
+    try { rec.mr.stop(); } catch (e) { done(); }
   });
 }
 function renderRec(now, force) {
@@ -1367,6 +1853,9 @@ const BGM_TRACKS = [
 });
 function bgmTitle(name) { return String(name || '').replace(/\.[^.]+$/, '').slice(0, 40) || '曲'; }
 
+// 用意した曲が読めないのは、曲ではなく通信のため
+const BGM_LOAD_NG = '曲を読み込めませんでした。通信の具合を確かめて、もう一度、流してください。';
+
 function playBgm() {
   if ((!BGM.file && !BGM.track) || !S.media || !S.room) return;
   stopBgmLocal();
@@ -1379,19 +1868,51 @@ function playBgm() {
   const title = blob ? bgmTitle(BGM.file.name) : BGM.track.title;
   el.src = url;
   const startedAt = Date.now();
-  const mine = S.bgm = { el, url, blob, startedAt, seen: false };
+  const mine = S.bgm = { el, url, blob, title, startedAt, seen: false, playing: false };
+  watchBgm(mine);
   el.addEventListener('ended', () => { if (S.bgm === mine) stopBgmAll(); });
   try { S.media.playBgm(el, BGM.vol / 100); } catch (e) { console.warn(e); }
   // play() は押した手の中で呼ぶ（iPhone では、押した直後でないと鳴らない）
   el.play().then(() => {
     if (S.bgm !== mine) return;
-    S.room.setState({ bgm: { owner: S.myId, title, startedAt } });
+    mine.playing = true;
+    settleBgm(mine, { owner: S.myId, title, startedAt });
   }).catch((e) => {
+    if (S.bgm !== mine) return;   // 待つ間に、止めた・別の曲にした
     console.warn(e);
-    if (S.bgm === mine) stopBgmLocal();
-    toast('この曲のファイルは流せません。別のファイルを選んでください');
+    stopBgmLocal();
+    clearMyBgm();
+    toast(blob ? 'この曲のファイルは流せません。別のファイルを選んでください' : BGM_LOAD_NG, blob ? 3200 : 8000);
   });
   paintBgm();
+}
+// 自分の曲を部屋に書き、書いたあとの部屋を見て確かめる。同じ時にほかの人の曲が後から書かれていたら、自分の曲を止める
+async function settleBgm(mine, row) {
+  const ok = await S.room.setState({ bgm: row });
+  if (S.bgm !== mine || !S.room) return;
+  if (!ok) { stopBgmLocal(); return; }   // 部屋に出せなかったら、鳴らすのも止める
+  const cur = await S.room.getState('bgm').catch(() => undefined);
+  if (S.bgm !== mine || cur === undefined) return;
+  mine.seen = true;   // ここから後に変わった分は、syncBgm が見る
+  if (!cur || cur.owner !== row.owner || cur.startedAt !== row.startedAt) stopBgmLocal();
+}
+// 自分の曲が「いま流れている曲」に出ていたら消す（ほかの人が流している曲は消さない）
+function clearMyBgm() {
+  if (S.state.bgm && S.state.bgm.owner === S.myId && S.room) S.room.setState({ bgm: null }, true);
+}
+// 曲が進んでいるかを見張る。通信が切れるなどで進まなくなったら、表示を消して知らせる
+function watchBgm(mine) {
+  let last = -1, at = performance.now();
+  const timer = setInterval(() => {
+    if (S.bgm !== mine) { clearInterval(timer); return; }
+    const now = performance.now(), t = mine.el.currentTime;
+    if (t !== last || S.media.ac.state !== 'running') { last = t; at = now; return; }
+    if (now - at < (mine.playing ? 6000 : 15000)) return;
+    clearInterval(timer);
+    stopBgmLocal();
+    clearMyBgm();
+    toast(mine.playing ? 'BGM が途中で止まりました。もう一度、流してください。' : BGM_LOAD_NG, 8000);
+  }, 1000);
 }
 // この端末で鳴らしている曲を止める（部屋の状態は触らない）
 function stopBgmLocal() {
@@ -1406,7 +1927,7 @@ function stopBgmLocal() {
 // 全員の BGM を止める（だれが押してもよい）
 function stopBgmAll() {
   stopBgmLocal();
-  if (S.state.bgm && S.room) S.room.setState({ bgm: null });
+  if (S.state.bgm && S.room) S.room.setState({ bgm: null }, S.state.bgm.owner === S.myId);
 }
 // 部屋の状態が変わったとき: ほかの人が新しい曲を流した・だれかが止めたら、自分の曲を止める
 function syncBgm() {
@@ -1484,8 +2005,9 @@ function openBgmDialog() {
 function paintBgmDialog() {
   const now = $('#bgm-now');
   if (!now) return;
-  now.textContent = S.state.bgm ? `いま流れている曲：${bgmLabel()}` : 'いま流れている曲はありません';
-  now.classList.toggle('on', !!S.state.bgm);
+  const wait = S.bgm && !(S.state.bgm && S.state.bgm.startedAt === S.bgm.startedAt);   // 押した曲が、まだ流れ始めていない
+  now.textContent = wait ? `読み込み中：♪ ${S.bgm.title}` : S.state.bgm ? `いま流れている曲：${bgmLabel()}` : 'いま流れている曲はありません';
+  now.classList.toggle('on', wait || !!S.state.bgm);
   $('#bgm-fn').textContent = BGM.file ? BGM.file.name : '曲を選んでいません';
   $('#bgm-vv').textContent = `${BGM.vol}%`;
   $('#b-bplay').disabled = !BGM.file;
@@ -1496,7 +2018,7 @@ function paintBgmDialog() {
 
 // ---------- 音の設定 ----------
 const CAN_SINK = typeof HTMLMediaElement !== 'undefined' && 'setSinkId' in HTMLMediaElement.prototype;
-function remoteVol() { return Math.min(100, Math.max(0, Number(getPref(SND_KEYS.remote, '100')) || 0)); }
+function remoteVol() { return getVol(SND_KEYS.remote, 100); }
 // ほかの人の声の <audio> に、音量と出口（スピーカー）を当てる
 function applyRemoteAudio(el) {
   el.volume = remoteVol() / 100;
@@ -1604,17 +2126,34 @@ function openSoundDialog() {
 // 押した人の端末で鳴らし、BGM と同じ通り道で全員に届ける（録画にも入る。声の加工・口の動き・字幕は通らない）。重ねて鳴らせる
 const SE_SVG = '<svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v3M12 18v3M3 12h3M18 12h3M5.6 5.6l2.1 2.1M16.3 16.3l2.1 2.1M5.6 18.4l2.1-2.1M16.3 7.7l2.1-2.1"/></svg>';
 const SE_LIST = ['ピンポーン！', 'キラキラ', 'ズビシ', 'ぶぶー', 'ジャン！', 'ズーン'].map((label, i) => ({ label, url: new URL(`../sounds/se/se${i + 1}.mp3`, import.meta.url).href }));
-const SE = { vol: 70, bufs: null };
-// 初めて窓を開いたときに、6つとも読み込んでおく（押してすぐ鳴るように）
-function loadSe() {
-  if (SE.bufs || !S.media) return;
-  SE.bufs = SE_LIST.map((s) => fetch(s.url).then((r) => r.arrayBuffer()).then((ab) => S.media.ac.decodeAudioData(ab)).catch((e) => { console.warn(e); return null; }));
+const SE = { vol: 70, bufs: [], ready: [] };   // bufs: 読んでいる途中か、読めた物 / ready: 読み込みが済んだ物（読めなかった物も含む）
+// 窓を開いたときに、6つとも読み込んでおく（押してすぐ鳴るように）。前に読めなかった物は読み直す
+function loadSe(only) {
+  if (!S.media) return;
+  SE_LIST.forEach((s, i) => {
+    if (SE.bufs[i] || (only != null && only !== i)) return;
+    SE.ready[i] = false;
+    SE.bufs[i] = withTimeout(fetch(s.url).then((r) => r.arrayBuffer())).then((ab) => S.media.ac.decodeAudioData(ab)).catch((e) => { console.warn(e); SE.bufs[i] = null; return null; });
+    SE.bufs[i].then(() => { SE.ready[i] = true; paintSe(); });
+  });
+  paintSe();
+}
+// 読み込みが済むまでは押せない（待つ間に押した分が、あとでまとめて鳴らないように）
+function paintSe() {
+  const box = $('#se-grid');
+  if (!box) return;
+  $$('[data-se]', box).forEach((b) => { b.disabled = !SE.ready[Number(b.dataset.se)]; });
+  $('#se-load').hidden = SE_LIST.every((s, i) => SE.ready[i]);
 }
 async function playSe(i) {
   if (!S.media) return;
-  loadSe();
+  if (SE.bufs[i] && !SE.ready[i]) return;   // 読み込みの途中
+  const at = performance.now();
+  loadSe(i);
   const buf = await SE.bufs[i];
-  if (!buf) { toast('この効果音を鳴らせませんでした'); return; }
+  if (!S.media) return;
+  if (!buf) { toast('この効果音を鳴らせませんでした。もう一度押すと、読み込み直します。'); return; }
+  if (performance.now() - at > 2000) return;   // 読み直しに時間がかかった時は、遅れて鳴らさない（また押せるようになる）
   S.media.playSe(buf, SE.vol / 100);
 }
 function openSeDialog() {
@@ -1623,11 +2162,13 @@ function openSeDialog() {
     <button type="button" class="x" aria-label="閉じる">${icon('close')}</button>
     <h2>効果音</h2>
     <div class="lead">押すと、参加している全員に聞こえます。録画にも入ります。続けて押せます。</div>
+    <div class="se-load" id="se-load" role="status">読み込み中</div>
     <div class="se-grid" id="se-grid">${SE_LIST.map((s, i) => `<button type="button" class="btn" data-se="${i}">${esc(s.label)}</button>`).join('')}</div>
     <label class="lbl" for="se-vol" style="margin-top:18px">音量 <b id="se-vv">${SE.vol}%</b></label>
     <input type="range" id="se-vol" min="0" max="100" step="1" value="${SE.vol}" style="--p:${SE.vol}%">
     <div class="rnote" style="margin-top:12px">YouTube に載せるなら、使ってよい音（著作権フリーなど）か確かめてください</div>
     <div class="acts" style="margin-top:14px"><button type="button" class="btn" id="b-seclose">閉じる</button></div>`);
+  paintSe();
   $('#se-grid', scrim).addEventListener('click', (ev) => {
     const b = ev.target.closest('[data-se]');
     if (b) playSe(Number(b.dataset.se));
@@ -1645,15 +2186,11 @@ function openSeDialog() {
 // 送った字を、全員の舞台に出す（録画にも入る）。色は受け取った側で、送った人のキャラから決める
 const DM_SVG = '<svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 6.5h11M3.5 12h11M8 17.5h12M4 6.5h1.5M18 12h2.5M3.5 17.5H5"/></svg>';
 const DM_PRESETS = ['草', '8888', 'それな', '！？'];
-const DM_WAIT = 300;   // 続けて送るときに空ける間（ミリ秒）
-let dmSentAt = -Infinity;
 function savedDmKind() { try { return localStorage.getItem('ck-dm') || ''; } catch (e) { return ''; } }
 // 送れたら true
 function sendDanmaku(text, kind) {
   const d = cleanDanmaku({ text, kind });
-  const now = performance.now();
-  if (!d || !S.mesh || now - dmSentAt < DM_WAIT) return false;
-  dmSentAt = now;
+  if (!d || !S.mesh) return false;
   S.mesh.broadcast({ t: 'dm', text: d.text, kind: d.kind }, true);
   S.danmaku.add(d, colorOf(S.myId));
   return true;
@@ -1665,13 +2202,23 @@ function setupDanmaku() {
     b.classList.toggle('on', b.dataset.dk === kind);
     b.setAttribute('aria-pressed', b.dataset.dk === kind);
   });
+  // 小さくたたむ（1段だけにして、舞台をその分だけ上に縮める）。縦の携帯では舞台の下に出るので、たたまない（CSS で、いつも広げた形）
+  const fold = $('#dm-fold');
+  let folded = true;
+  const paintFold = () => {
+    box.classList.toggle('fold', folded);
+    document.body.classList.toggle('dm-s', folded && !box.hidden);
+    fold.textContent = folded ? `出し方：${DM_KINDS.find((k) => k.id === kind).label}` : 'たたむ';
+    fold.setAttribute('aria-expanded', !folded);
+    fitStage();
+  };
   const open = (on) => {
     box.hidden = !on;
     btn.classList.toggle('on', on);
     btn.setAttribute('aria-expanded', on);
     if (!on) inp.blur();
     else if (!touchUi()) inp.focus();   // 携帯では、定型ボタンだけ使うときにキーボードが出ないように
-    fitStage();
+    paintFold();
   };
   const sendTyped = () => { if (sendDanmaku(inp.value, kind)) inp.value = ''; };
   btn.setAttribute('aria-expanded', 'false');
@@ -1688,10 +2235,11 @@ function setupDanmaku() {
     const b = ev.target.closest('button');
     if (!b) return;
     if (b.id === 'dm-go') sendTyped();
+    else if (b === fold) { folded = !folded; paintFold(); }
     else if (b.dataset.dt) sendDanmaku(b.dataset.dt, kind);
     else if (b.dataset.dk) {
       kind = b.dataset.dk;
-      try { localStorage.setItem('ck-dm', kind); } catch (e) { /* なし */ }
+      setPref('ck-dm', kind);
       paint();
     }
   });
@@ -1712,10 +2260,35 @@ function setupDanmaku() {
 }
 
 // ---------- 5 退室 ----------
+// 録画中や発言がある時は、読み込み直す・タブを閉じる・別のページへ移る前に、ブラウザの確認を出す
+window.addEventListener('beforeunload', (ev) => {
+  if (S.screen !== 'meet' || (!S.rec && !S.transcript.length)) return;
+  ev.preventDefault();
+  ev.returnValue = '';
+});
+
+// 会議中は履歴に1つ足しておき、「戻る」（携帯で横に払う動きも）で会議から抜けずに、退室の窓を出す
+let backGuard = false;
+function guardBack() { backGuard = true; history.pushState({ meet: 1 }, ''); }
+window.addEventListener('popstate', () => {
+  if (!backGuard || S.screen !== 'meet') return;
+  history.pushState({ meet: 1 }, '');
+  if (S.transcript.length) askLeave(); else confirmLeave();
+});
+function unguardBack() {
+  if (!backGuard) return;
+  backGuard = false;
+  history.back();   // 足した分を戻す
+}
+
+// 発言があれば文字起こしの窓、録画中（録音中）なら確かめる窓を出す。どちらも無ければ、すぐに出る
 function askLeave() {
-  if (!S.transcript.length) { leaveNow(false); return; }
+  if (!S.transcript.length) {
+    if (S.rec) confirmLeave(); else leaveNow(false);
+    return;
+  }
   const lines = S.transcript.slice(0, 6);
-  const mins = Math.max(1, Math.round((Date.now() - S.meetStart) / 60000));
+  const mins = Math.max(1, Math.round(elapsedMs() / 60000));
   const scrim = openDialog(`
     <button type="button" class="x" aria-label="会議にもどる">${icon('close')}</button>
     <h2>文字起こしを保存しますか</h2>
@@ -1732,24 +2305,42 @@ function askLeave() {
   $('#b-save', scrim).addEventListener('click', () => leaveNow(true));
 }
 
+function confirmLeave() {
+  const scrim = openDialog(`
+    <button type="button" class="x" aria-label="会議にもどる">${icon('close')}</button>
+    <h2>退室しますか</h2>
+    <div class="lead">${S.rec ? `${S.rec.kind === 'audio' ? '録音' : '録画'}は止めて、ファイルに保存します。` : 'この会議から出ます。'}</div>
+    <div class="acts"><button type="button" class="btn ghost" id="b-lstay">会議にもどる</button>
+      <button type="button" class="btn pri" id="b-lgo">退室する</button></div>`);
+  $('#b-lstay', scrim).addEventListener('click', () => closeDialog());
+  $('#b-lgo', scrim).addEventListener('click', () => leaveNow(false));
+}
+
 async function leaveNow(save) {
+  if (S.leaving) return;
+  S.leaving = true;
   closeDialog();
-  if (save) saveTranscript();
-  if (S.rec) await stopRec();
+  const names = [save ? saveTranscript() : ''];
+  if (S.rec) names.push(await stopRec());
+  toastSaved(names.filter(Boolean));
   if (S.share) stopShare();
   if (S.bgm) stopBgmAll();
   stopCaptions();
   if (S.mesh) S.mesh.closeAll();
   S.remote.forEach((r) => { if (r.audio) { r.audio.srcObject = null; r.audio.remove(); } });
   S.remote.clear();
-  if (S.room) { const r = S.room; S.room = null; await r.leave(); }
+  releaseMe();
+  if (S.room) { const r = S.room; S.room = null; r.leave(); }   // 返事は待たない（通信が止まっていても、マイクを切って出られるように）
   if (S.media) { S.media.close(); S.media = null; }
-  document.body.classList.remove('meeting');
+  document.body.classList.remove('meeting', 'dm-s');
+  document.documentElement.classList.remove('meeting');
   S.screen = 'left';
+  S.leaving = false;
+  unguardBack();
   app.innerHTML = topBar() + `<div class="entry"><div class="col"><div class="card" style="min-height:0">
     <h1>退室しました</h1><div class="lead">おつかれさまでした。</div>
-    <div style="display:flex;gap:12px"><a class="btn" href="${esc(roomUrl(S.roomId))}">もう一度入る</a>
-    <a class="btn pri" style="flex:1" href="${esc(location.pathname)}">新しい部屋を作る${icon('arrow')}</a></div></div></div></div>`;
+    <div class="lbtns"><a class="btn" href="${esc(roomUrl(S.roomId))}">もう一度入る</a>
+    <a class="btn pri" href="${esc(location.pathname)}">新しい部屋を作る${icon('arrow')}</a></div></div></div></div>`;
 }
 
 // ---------- 毎コマの仕事 ----------
@@ -1787,8 +2378,9 @@ function tick() {
     S.stage.update(model, now);
     if (!document.hidden) S.stage.render(stageCtx, model, { drag });
     renderRec(now);
-    const el = $('#elapsed');
-    if (el) el.textContent = mmss(Date.now() - S.meetStart);
+    const el = elapsedText();
+    $$('.elapsed').forEach((e) => { if (e.textContent !== el) e.textContent = el; });
+    paintCaps();
     if (S.rec) { const rt = $('#rectime'); if (rt) rt.textContent = mmss(Date.now() - S.rec.start); }
   }
 }
@@ -1796,27 +2388,42 @@ function rafLoop() { if (!document.hidden) tick(); requestAnimationFrame(rafLoop
 requestAnimationFrame(rafLoop);
 try {
   const w = new Worker(new URL('./tick-worker.js', import.meta.url));
-  w.onmessage = () => { if (document.hidden) tick(); };
+  w.onmessage = () => { if (document.hidden) { tick(); pulse(); } };
 } catch (e) { /* 裏に回ると動きが遅くなるだけ */ }
 
 // ---------- 始まり ----------
 async function boot() {
+  window.__ckStarted = true;   // ここまで来れば部品は読めている（index.html の知らせを止める）
+  if (history.state && history.state.meet) history.back();   // 会議中に読み込み直した時に残る、「戻る」よけの分
   setMouth(savedMouth(), false);
   setBlink(savedBlink(), false);
   try {
-    S.db = await getDb();
+    S.db = await withTimeout(getDb());
   } catch (e) {
     console.warn(e);
-    app.innerHTML = topBar() + '<div class="entry"><div class="col"><div class="card" style="min-height:0"><h1>つなぎ役に接続できません</h1><div class="lead">通信の具合を確かめて、ページを読み込み直してください。</div></div></div></div>';
+    // DOMException は、端末のデータの保存を開けなかった時。ほかは通信のため
+    const [title, lead] = e instanceof DOMException
+      ? ['この端末にデータを保存できません', 'ブラウザの設定で、このページのデータの保存を許可して、読み込み直してください。']
+      : ['会議のサーバに接続できません', '通信の具合を確かめて、ページを読み込み直してください。'];
+    app.innerHTML = topBar() + `<div class="entry"><div class="col"><div class="card" style="min-height:0"><h1>${title}</h1><div class="lead">${lead}</div></div></div></div>`;
     return;
   }
-  cleanupOldRooms(S.db);
+  const swept = cleanupOldRooms(S.db);
+  syncClock();
   let v = null;
-  try { v = await S.db.get('defaults/v'); } catch (e) { console.warn('[キャラ会議] 声の初期値を読めないため、既定の声を使います', e); }
+  try { v = await withTimeout(S.db.get('defaults/v')); } catch (e) { console.warn('[キャラ会議] 声の初期値を読めないため、既定の声を使います', e); }
   S.defaults = cleanDefaults(v);
+  S.char = savedChar();
   S.voice = cleanVoice(S.defaults[S.char]);
-  if (S.roomId && validRoomId(S.roomId)) showInvite();
-  else { S.roomId = ''; showCreate(false); }
+  const asked = (params.get('room') || '').trim();
+  if (!asked) { showCreate(false); return; }
+  if (S.roomId && S.roomId !== asked) {   // 直した名前を URL にも（読み込み直しやコピーのため）
+    const u = new URL(location.href);
+    u.searchParams.set('room', S.roomId);
+    history.replaceState(null, '', u.href);
+  }
+  await Promise.race([swept, new Promise((r) => setTimeout(r, 3000))]);   // 期限の過ぎた部屋を片付けてから見る（消える部屋の、招待の画面を出さないように）
+  showInvite();   // 部屋の名前として読めない時は「この部屋は見つかりません」
 }
 
 if (DEBUG) {

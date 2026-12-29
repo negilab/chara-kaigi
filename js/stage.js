@@ -47,11 +47,13 @@ function drawIcon(g, name, x, y, size, color, lw = 1.6) {
 }
 
 // ---------- 背景（一度だけ描いておく） ----------
+// 端末の描画の働きが落ちて戻ると、描いておいた中身が消えるので、その時は次のコマで描き直す
 let bgCanvas = null;
 function background() {
   if (bgCanvas) return bgCanvas;
   const c = bgCanvas = document.createElement('canvas');
   c.width = W; c.height = H;
+  ['contextlost', 'contextrestored'].forEach((ev) => c.addEventListener(ev, () => { if (bgCanvas === c) bgCanvas = null; }));
   const g = c.getContext('2d');
   const lin = g.createLinearGradient(0, 0, 0, H);
   lin.addColorStop(0, '#1a2240'); lin.addColorStop(0.55, '#131a30'); lin.addColorStop(1, '#0f1426');
@@ -81,6 +83,9 @@ export function cleanPos(p) {
   if (!isFinite(x) || !isFinite(y)) return null;
   return { x: Math.min(POS_X[1], Math.max(POS_X[0], x)), y: Math.min(POS_Y[1], Math.max(POS_Y[0], y)) };
 }
+// 下へ隠せるのは、絵の高さのこの割合まで（口元から上が、いつも舞台に見えるように）
+const HIDE = 0.12;
+export function lowest(w) { return -HIDE * w * 0.5625; }   // w: 絵の幅。返り値: いちばん下の置き場所（下からの位置）
 // 置き場所の決まっていない人を、空いているところへ（決まった手順なので、だれの画面でも同じ場所になる）
 export function freeSpot(placed, w) {
   let best = 960, bestD = -Infinity;
@@ -105,7 +110,9 @@ export function computeLayout(people, pos) {
     const placed = [];
     people.forEach((p) => {
       const q = cleanPos(pos[p.id]);
-      if (q) { const L = { x: q.x * W, w: SIZE_W[p.size] || SIZE_W.L, bottom: H - q.y * H }; out.set(p.id, L); placed.push(L); }
+      if (!q) return;
+      const w = SIZE_W[p.size] || SIZE_W.L, L = { x: q.x * W, w, bottom: Math.max(lowest(w), H - q.y * H) };
+      out.set(p.id, L); placed.push(L);
     });
     people.forEach((p) => {
       if (out.has(p.id)) return;
@@ -134,6 +141,21 @@ export function computeLayout(people, pos) {
   }
   people.forEach((p, i) => out.set(p.id, { x: xs[i], w: ws[i], bottom: 0 }));
   return out;
+}
+
+// お題の枠の場所と字の大きさ。ふだんは舞台の真ん中で 30px。番組名に当たる長さなら右へずらし、
+// それでも右の余白まで入りきらなければ、字を小さくして収める（画面の「書き換える場所」も、この値を使う）
+export function topicBox(g, show, topic) {
+  g.save();
+  g.font = `800 30px ${FONT}`;
+  g.letterSpacing = '1.8px';
+  const left = 100 + 46 + 14 + g.measureText(show).width + 28;   // 番組名の右端＋すきま
+  g.letterSpacing = '0px';
+  const tw = g.measureText(`お題：${topic}`).width;
+  g.restore();
+  const right = W - 100, k = Math.min(1, (right - left - 68) / tw);
+  const w = tw * k + 68;
+  return { x: Math.min(right - w, Math.max(left, 960 - w / 2)), y: 92, w, h: 60, px: 30 * k };
 }
 
 // ---------- 描く ----------
@@ -167,7 +189,7 @@ export function createStage() {
       seen.add(p.id);
       // ドラッグ中（だれかが動かしている途中）は、その場所を目標に
       const lv = live[p.id];
-      if (lv) L = Object.assign({}, L, { x: lv.x * W, bottom: H - lv.y * H });
+      if (lv) L = Object.assign({}, L, { x: lv.x * W, bottom: Math.max(lowest(L.w), H - lv.y * H) });
       let a = anim.get(p.id);
       if (!a) { a = { x: L.x, w: L.w, bottom: L.bottom, talk: 0, hop: 0, grow: 0, lift: 0 }; anim.set(p.id, a); }
       if (lv && lv.local) { a.x = L.x; a.bottom = L.bottom; }   // 自分で動かしている絵は、指（マウス）にぴったり
@@ -288,18 +310,16 @@ export function createStage() {
   function drawTopic(g, model) {
     if (model.share || !model.topic) return;
     g.save();
-    g.font = `800 30px ${FONT}`;
+    const { x, y, w, px } = topicBox(g, model.show || "meet'", model.topic);
+    g.font = `800 ${px}px ${FONT}`;
     g.textBaseline = 'middle';
     const a = 'お題', b = '：', c = model.topic;
-    const wa = g.measureText(a).width, wb = g.measureText(b).width, wc = g.measureText(c).width;
-    const w = 34 + wa + wb + wc + 34;
-    const x = 960 - w / 2, y = 92;
+    const wa = g.measureText(a).width, wb = g.measureText(b).width;
     pill(g, x, y, w, 60, 30, 'rgba(15,20,38,.55)', 'rgba(255,255,255,.12)');
     g.fillStyle = '#eef1f7'; g.fillText(a, x + 34, y + 31);
     g.fillStyle = AC; g.fillText(b, x + 34 + wa, y + 31);
     g.fillStyle = '#eef1f7'; g.fillText(c, x + 34 + wa + wb, y + 31);
     g.restore();
-    model.__topicBox = { x, y, w, h: 60 };
   }
 
   function wrap(g, text, maxW) {
@@ -321,7 +341,7 @@ export function createStage() {
   const boundsCache = new WeakMap();
   function artBounds(art) {
     const bm = art && art.base;
-    if (!bm) return { t: 0, b: 1, l: 0, r: 1 };
+    if (!bm) return { t: 0.2, b: 1, l: 0.27, r: 0.73 };   // 絵が読めていない間の、おおよその範囲
     let v = boundsCache.get(bm);
     if (v) return v;
     v = { t: 0, b: 1, l: 0, r: 1 };
@@ -341,11 +361,61 @@ export function createStage() {
     return v;
   }
   function clampX(x, w) { return Math.min(W - EDGE - w, Math.max(EDGE, x)); }
+  // 字幕が、ほかの人の字幕や名札に重なる時は、上下にずらす（名札が上の人は上へ、下の人は下へ。入らなければ逆へ）
+  function clearY(box, down, taken) {
+    for (const dir of (down ? [1, -1] : [-1, 1])) {
+      let y = box.y;
+      for (let i = 0; i <= taken.length; i++) {
+        const hit = taken.find((q) => box.x < q.x + q.w && q.x < box.x + box.w && y < q.y + q.h && q.y < y + box.h);
+        if (!hit) return y;
+        y = dir > 0 ? hit.y + hit.h + CAP_GAP : hit.y - CAP_GAP - box.h;
+        if (y < EDGE || y + box.h > H - EDGE) break;
+      }
+    }
+    return box.y;
+  }
+  // 名前が幅に入らない時は、終わりを「…」にする（字の形は、呼ぶ前に決めておく）
+  function shorten(g, name, maxW) {
+    if (g.measureText(name).width <= maxW) return name;
+    const cs = Array.from(name);
+    while (cs.length > 1 && g.measureText(cs.join('') + '…').width > maxW) cs.pop();
+    return cs.join('') + '…';
+  }
+  // 隣と重なる名札は、重ならない幅まで縮める（短い名前はそのまま、長いほうを縮める）。
+  // 話して絵が動くたびに縮み方が変わらないように、ふだんの高さ（restY）が同じ人どうしでも比べる
+  function fitTags(g, tags) {
+    const GAP = 8, MIN = 96, SHIFT = 60;   // となりとのすきま・これより短くはしない・頭の真ん中から横へずらす上限
+    tags.forEach((t) => { t.l = EDGE; t.r = W - EDGE; t.hit = false; });
+    tags.slice().sort((a, b) => a.cx - b.cx).forEach((a, i, row) => row.slice(i + 1).forEach((b) => {
+      if (Math.abs(a.ty - b.ty) >= TAG_H && Math.abs(a.restY - b.restY) >= TAG_H) return;
+      if (a.tx + a.tw + GAP <= b.tx) return;
+      // 2枚の境目。ふだんは2人の真ん中。短い名前は縮めずに、長いほうへ寄せる
+      let m = (a.cx + b.cx) / 2;
+      if (a.cx + a.tw / 2 + GAP / 2 < m) m = a.cx + a.tw / 2 + GAP / 2;
+      else if (b.cx - b.tw / 2 - GAP / 2 > m) m = b.cx - b.tw / 2 - GAP / 2;
+      a.r = Math.min(a.r, m - GAP / 2); b.l = Math.max(b.l, m + GAP / 2);
+      a.hit = b.hit = true;
+    }));
+    g.save();
+    g.font = `800 ${TAG_SIZE}px ${FONT}`;
+    g.letterSpacing = '1px';
+    tags.forEach((t) => {
+      if (!t.hit) return;
+      const max = Math.min(t.r - t.l, 2 * (Math.min(t.cx - t.l, t.r - t.cx) + SHIFT));
+      if (t.tw > max) {
+        t.name = shorten(g, t.name, Math.max(MIN, max) - TAG_PAD * 2);
+        t.tw = g.measureText(t.name).width + TAG_PAD * 2;
+      }
+      t.tx = clampX(Math.max(t.l, Math.min(t.r - t.tw, t.cx - t.tw / 2)), t.tw);
+    });
+    g.restore();
+  }
   function drawTags(g, model) {
     const caps = model.captionsOn === false ? {} : (model.caps || {});
+    const tags = [], taken = [], bubbles = [];   // 名札 / 置いた名札・字幕の場所 / これから描く字幕
     model.people.forEach((p) => {
       const a = anim.get(p.id);
-      if (!a || !p.art) return;
+      if (!a) return;   // 絵が読めていなくても、名札と字幕は出す
       // 絵の描かれている場所（drawPerson と同じ計算。話す人の拡大・持ち上げも含む）
       const w = a.w * (1 + (GROW - 1) * (a.grow || 0)), h = w * 0.5625;
       const lf = a.lift || 0;
@@ -383,6 +453,14 @@ export function createStage() {
         tx = side > 0 ? artR + 12 : Math.max(EDGE, artL - 12 - sw);
         ty = Math.min(H - EDGE - need, Math.max(EDGE, artTop + 10));
       }
+      g.restore();
+      const restTop = H - a.bottom - a.w * 0.5625 * (1 - bb.t) - 10 - TAG_H;   // 話していない時の、頭の上の高さ
+      tags.push({ p, a, cap, lines, lh, bw, bh, below, side, name, tw, tx, ty, cx: side ? tx + tw / 2 : a.x, restY: restTop >= EDGE ? restTop : ty });
+    });
+    fitTags(g, tags);
+    tags.forEach((t) => {
+      const { p, a, cap, lines, lh, bw, bh, below, side, name, tw, tx, ty } = t;
+      g.save();
       g.shadowColor = 'rgba(0,0,0,.35)'; g.shadowBlur = 10; g.shadowOffsetY = 3;
       pill(g, tx, ty, tw, TAG_H, 10, p.color || 'rgba(12,16,30,.86)');
       g.shadowColor = 'transparent';
@@ -391,22 +469,30 @@ export function createStage() {
       g.fillStyle = p.color ? inkOn(p.color) : '#fff';
       g.textBaseline = 'middle';
       g.fillText(name, tx + TAG_PAD, ty + TAG_H / 2 + 1);
-      // 吹き出し
+      g.restore();
+      taken.push({ x: tx, y: ty, w: tw, h: TAG_H });
       if (lines) {
-        g.globalAlpha = cap.alpha == null ? 1 : cap.alpha;
-        const bx = side ? clampX(tx, bw) : clampX(a.x - bw / 2, bw);
-        const by = below ? ty + TAG_H + CAP_GAP : ty - CAP_GAP - bh;
-        g.shadowColor = 'rgba(0,0,0,.35)'; g.shadowBlur = 14; g.shadowOffsetY = 4;
-        g.beginPath(); g.roundRect(bx, by, bw, bh, 14);
-        g.fillStyle = 'rgba(12,16,30,.8)'; g.fill();
-        g.shadowColor = 'transparent';
-        g.lineWidth = 2; g.strokeStyle = p.color || 'rgba(255,255,255,.3)'; g.stroke();
-        g.font = `700 ${CAP_SIZE}px ${FONT}`;
-        g.letterSpacing = '0.5px';
-        g.fillStyle = '#fff';
-        g.textBaseline = 'top';
-        lines.forEach((l, k) => g.fillText(l, bx + CAP_PAD_X, by + CAP_PAD_Y + lh * k + (lh - CAP_SIZE) / 2));
+        const x = side ? clampX(tx, bw) : clampX(a.x - bw / 2, bw);
+        bubbles.push({ p, cap, lines, lh, below, x, y: below ? ty + TAG_H + CAP_GAP : ty - CAP_GAP - bh, w: bw, h: bh });
       }
+    });
+    // 吹き出し（名札を全員分置いたあとに、順に空いている高さへ）
+    bubbles.forEach((b) => {
+      const { p, cap, lines, lh, x: bx, w: bw, h: bh } = b;
+      const by = clearY(b, b.below, taken);
+      taken.push({ x: bx, y: by, w: bw, h: bh });
+      g.save();
+      g.globalAlpha = cap.alpha == null ? 1 : cap.alpha;
+      g.shadowColor = 'rgba(0,0,0,.35)'; g.shadowBlur = 14; g.shadowOffsetY = 4;
+      g.beginPath(); g.roundRect(bx, by, bw, bh, 14);
+      g.fillStyle = 'rgba(12,16,30,.8)'; g.fill();
+      g.shadowColor = 'transparent';
+      g.lineWidth = 2; g.strokeStyle = p.color || 'rgba(255,255,255,.3)'; g.stroke();
+      g.font = `700 ${CAP_SIZE}px ${FONT}`;
+      g.letterSpacing = '0.5px';
+      g.fillStyle = '#fff';
+      g.textBaseline = 'top';
+      lines.forEach((l, k) => g.fillText(l, bx + CAP_PAD_X, by + CAP_PAD_Y + lh * k + (lh - CAP_SIZE) / 2));
       g.restore();
     });
   }
@@ -462,6 +548,8 @@ export function createStage() {
     g.setTransform(k, 0, 0, k, 0, 0);
     g.filter = 'none';
     g.globalAlpha = 1;
+    // 毎コマ、まず全面を塗る（背景の絵が消えていても、前のコマの跡が残らないように）
+    g.fillStyle = '#131a30'; g.fillRect(0, 0, W, H);
     if (model.share) drawShare(g, model);
     else g.drawImage(background(), 0, 0);
     drawShow(g, model);
@@ -480,8 +568,8 @@ export function createStage() {
       drawPerson(g, `${model.key}-${p.id}`, p, a, { small: !!model.share });
     });
     badges.forEach((b) => drawBadge(g, b));
-    drawTags(g, model);
-    if (model.danmaku) model.danmaku.draw(g);   // 弾幕はいちばん上（画面共有のあいだも、録画にも出る）
+    if (model.danmaku) model.danmaku.draw(g);   // 弾幕は絵の上（画面共有のあいだも、録画にも出る）
+    drawTags(g, model);                         // 名札と字幕は、弾幕より手前
     g.restore();
   }
 

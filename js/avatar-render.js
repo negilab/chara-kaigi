@@ -20,10 +20,16 @@
   var FILES = { base: 'base.png', mouthOpen: 'mouth_open.png', mouthHalf: 'mouth_half.png', eyesClosed: 'eyes_closed.png' };
 
   function loadBitmap(url) {
-    return fetch(url).then(function (r) {
+    // 返事が来ないままにしない（返事は20秒、読み終わりは60秒まで）
+    var ac = new AbortController();
+    var t = setTimeout(function () { ac.abort(); }, 20000);
+    return fetch(url, { signal: ac.signal }).then(function (r) {
       if (!r.ok) throw new Error('HTTP ' + r.status);
+      clearTimeout(t);
+      t = setTimeout(function () { ac.abort(); }, 60000);
       return r.blob();
-    }).then(function (b) { return createImageBitmap(b); });
+    }).then(function (b) { return createImageBitmap(b); })
+      .finally(function () { clearTimeout(t); });
   }
 
   // 背景の色（左上の色）を取る
@@ -53,6 +59,7 @@
         keys.forEach(function (k) { if (art[k]) art[k].close(); });
         throw new Error('base.png がありません');
       }
+      art.missing = keys.some(function (k) { return names[k] && !art[k]; });   // 読めなかった部品がある
       art.bg = cornerColor(art.base);
       return art;
     });

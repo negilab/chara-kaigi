@@ -6,7 +6,24 @@ export const SND_KEYS = { mic: 'ck-mic', ns: 'ck-ns2', gain: 'ck-micgain', spk: 
 // BGM・効果音の大きさの基準（つまみの値にこれを掛ける。前は 1 で、大きすぎたため 1/3 に）
 export const BGM_BASE = 1 / 3, SE_BASE = 1 / 3;
 export function getPref(k, d) { try { const v = localStorage.getItem(k); return v == null || v === '' ? d : v; } catch (e) { return d; } }
-export function setPref(k, v) { try { localStorage.setItem(k, String(v)); } catch (e) { /* なし */ } }
+// 覚えた音量（%）。数として読めない時は 100
+export function getVol(k, max) {
+  const s = String(getPref(k, '100')).trim(), v = Number(s);
+  return s && isFinite(v) ? Math.min(max, Math.max(0, v)) : 100;
+}
+// この端末に覚える。覚えられない端末では、初めの1回だけ onPrefFail で知らせる
+let prefFail = null;
+export function onPrefFail(fn) { prefFail = fn; }
+export function setPref(k, v) {
+  try { localStorage.setItem(k, String(v)); } catch (e) {
+    const f = prefFail;
+    prefFail = null;
+    if (f) f();
+  }
+}
+
+// マイクを開くときの条件（会議と管理画面で同じ物を使う）。clean: 雑音を抑える
+export function micConstraints(clean) { return { echoCancellation: clean, noiseSuppression: clean, autoGainControl: true }; }
 
 export class LocalMedia {
   constructor() {
@@ -20,12 +37,12 @@ export class LocalMedia {
     this.micId = getPref(SND_KEYS.mic, '');          // 選んだマイク（無ければ既定のマイク）
     // 雑音を抑える（既定は オフ。オンだと BGM のときに声が途切れたため。前の覚えた値は、名前を ck-ns2 に替えて使わない）
     this.ns = getPref(SND_KEYS.ns, '0') === '1';
-    this.inGainV = Math.min(2, Math.max(0, Number(getPref(SND_KEYS.gain, '100')) / 100 || 0));
+    this.inGainV = getVol(SND_KEYS.gain, 200) / 100;
   }
 
   // マイクを開くときの条件（今までと同じ。雑音を抑える・選んだマイクだけ変えられる）
   audioConstraints() {
-    const c = { echoCancellation: this.ns, noiseSuppression: this.ns, autoGainControl: true };
+    const c = micConstraints(this.ns);
     if (this.micId) c.deviceId = { exact: this.micId };
     return c;
   }

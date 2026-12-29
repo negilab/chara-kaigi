@@ -1,6 +1,6 @@
 // 顔の読み取り（自分の PC の中だけで動く。カメラの映像はどこにも送らない）
 // 拡張機能の face-frame.js をもとに、ページの中で直接動かす形にしたもの。
-import { FilesetResolver, FaceLandmarker } from '../vendor/mediapipe/vision_bundle.mjs';
+// 読み取りの部品は使う時に読み込む（読めなくても、会議には入れるように）
 
 const absUrl = (p) => new URL(p, import.meta.url).href;
 let landmarker = null;
@@ -8,6 +8,7 @@ let initing = null;
 let lastTs = 0;
 
 async function create(delegate) {
+  const { FilesetResolver, FaceLandmarker } = await import('../vendor/mediapipe/vision_bundle.mjs');
   const fileset = await FilesetResolver.forVisionTasks(absUrl('../vendor/mediapipe/wasm'));
   return FaceLandmarker.createFromOptions(fileset, {
     baseOptions: { modelAssetPath: absUrl('../vendor/mediapipe/face_landmarker.task'), delegate },

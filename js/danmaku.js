@@ -1,11 +1,11 @@
-// 弾幕（参加者が送った字を、舞台のいちばん上に描く）。
+// 弾幕（参加者が送った字を、舞台のキャラの上に描く。名札と字幕は、弾幕より手前）。
 // 座標は舞台と同じ 1920×1080。1つの一覧を update で進め、画面と録画の両方の canvas に draw で同じ絵を描く
 import { W, H } from './stage.js';
 
 export const DM_MAX = 40;       // 1回に送れる字の数
 // 値, 名前, 同時に出る数の上限, 字の倍率, 幅の上限（舞台に対する割合。マーキーは長くても縮めない）
 const KINDS = {
-  marquee: { label: 'マーキー' },
+  marquee: { label: '横に流す' },   // マーキー
   firework: { label: '花火', cap: 5, scale: 1.4, maxW: 0.5 },
   rain: { label: '雨あられ', cap: 3, scale: 0.95, maxW: 0.35 },
   don: { label: 'ドン', cap: 1, scale: 2.6, maxW: 0.84 }
@@ -26,7 +26,9 @@ const SPEED = 640;              // 速さ「はやい」（1秒に進む長さ�
 const RATE = 1.6;               // 雨あられの速さの倍率（「はやい」÷「ふつう」）
 const GAP = 60, TOP = 16, LANE_H = SIZE * 1.3;
 const LANES = Math.floor((H / 2 - TOP) / LANE_H);   // マーキーの段（舞台の上の半分だけ）
+const ITEMS_MAX = 40;           // 同時に流れるマーキーの上限（ほかの種類は KINDS の cap）
 const QUEUE_MAX = 40;           // 段が空くのを待つ字の上限
+const LATE = 3;                 // これより長く待った字は、流さずに捨てる（秒）
 const RISE = 0.9, SWELL = 1.9, BURST = 1.5;         // 花火: 上がる・ふくらむ・弾ける（秒）
 const DON = 2.3;
 const calmMQ = matchMedia('(prefers-reduced-motion: reduce)');
@@ -65,6 +67,10 @@ function stamp(g, sp, x, y, sx = 1, sy = sx, rot = 0, alpha = 1) {
   g.restore();
 }
 
+// 見た目の1字ずつに分ける（家族・肌の色・国旗のような、組み合わせの絵文字は分けない）
+const seg = typeof Intl !== 'undefined' && Intl.Segmenter ? new Intl.Segmenter('ja', { granularity: 'grapheme' }) : null;
+function letters(text) { return seg ? Array.from(seg.segment(text), (s) => s.segment) : Array.from(text); }
+
 export function createDanmaku() {
   let items = [], queue = [];   // 流れているマーキー / 段が空くのを待つマーキー
   let fx = [];                  // マーキー以外
@@ -72,6 +78,7 @@ export function createDanmaku() {
 
   // 速さは全部同じなので、出る時に重ならなければ最後まで重ならない
   function place(it) {
+    if (items.length >= ITEMS_MAX) return false;
     it.x = W + 10;
     const free = [];
     for (let l = 0; l < LANES; l++) if (items.every((o) => o.lane !== l || o.x + look(o).w + GAP <= it.x)) free.push(l);
@@ -88,6 +95,7 @@ export function createDanmaku() {
     const font = fontOf(SIZE);
     if (document.fonts && !document.fonts.check(font, f.text)) document.fonts.load(font, f.text).then(() => { f.sp = null; }, () => {});
     if (f.kind === 'marquee') {
+      f.at = clock;
       if ((queue.length || !place(f)) && queue.length < QUEUE_MAX) queue.push(f);
       return;
     }
@@ -102,7 +110,7 @@ export function createDanmaku() {
 
   // 花火が弾けた時の、字と光の粒
   function burst(f) {
-    const small = Array.from(f.text).filter((c) => c.trim()).slice(0, 10).map((c) => sprite(c, SIZE * 0.9, 300, f.color));
+    const small = letters(f.text).filter((c) => c.trim()).slice(0, 10).map((c) => sprite(c, SIZE * 0.9, 300, f.color));
     const dir = (i, m, v) => { const a = (i / m) * Math.PI * 2 + rnd(-0.12, 0.12); return { vx: Math.cos(a) * v, vy: Math.sin(a) * v }; };
     f.bits = Array.from({ length: 12 }, (_, i) => Object.assign({ sp: small[i % small.length], spin: rnd(-5, 5) }, dir(i, 12, rnd(420, 640))))
       .concat(Array.from({ length: 34 }, (_, i) => Object.assign({ r: rnd(4, 10), col: i % 3 ? f.color : '#fff' }, dir(i, 34, rnd(300, 980)))));
@@ -115,7 +123,7 @@ export function createDanmaku() {
     clock += dt;
     items.forEach((it) => { it.x -= SPEED * dt; });
     items = items.filter((it) => it.x + look(it).w > -10);
-    while (queue.length && place(queue[0])) queue.shift();
+    while (queue.length && (clock - queue[0].at > LATE || place(queue[0]))) queue.shift();
     fx.forEach((f) => {
       f.t += dt;
       if (f.kind === 'firework') {

@@ -1,8 +1,9 @@
 :root{
  --bg:#0f1422; --bg2:#121829; --surface:#171e30; --surface2:#1e2639; --line:rgba(255,255,255,.08);
- --tx:#eef1f7; --sub:#9aa3b8; --mute:#6c7590; --ac:#86a8ff; --acd:rgba(134,168,255,.16); --red:#f0656a;
+ --tx:#eef1f7; --sub:#9aa3b8; --mute:#8891ab; --ac:#86a8ff; --acd:rgba(134,168,255,.16); --red:#f0656a;
 }
 *{box-sizing:border-box;margin:0;padding:0}
+html{color-scheme:dark;scrollbar-color:#46506a transparent}   /* スクロールの棒を、画面に合わせた暗い色に */
 html,body{height:100%}
 body{background:radial-gradient(1200px 700px at 20% -10%,#18213a 0%,var(--bg) 55%),var(--bg);font-family:"M PLUS Rounded 1c","Yu Gothic UI","Meiryo",sans-serif;font-weight:500;color:var(--tx);font-size:15px;-webkit-font-smoothing:antialiased;letter-spacing:.02em;min-height:100vh;min-height:100dvh}
 button,input{font:inherit;color:inherit;letter-spacing:inherit}
@@ -25,7 +26,10 @@ svg.i{width:22px;height:22px;fill:none;stroke:currentColor;stroke-width:1.6;stro
 .btn.done{background:transparent;color:var(--sub);border-color:var(--line);cursor:default}
 .btn svg.i{width:19px;height:19px}
 .full{width:100%}
+/* 長い名前が入るボタン: 中で折り返す */
+.btn-wrap{height:auto;min-height:52px;padding:12px 20px;white-space:normal;overflow-wrap:anywhere;line-height:1.5}
 .spacer{flex:1}
+.err-top{margin:-8px 4px 20px;padding:12px 16px;border-radius:14px;background:rgba(240,101,106,.12);border:1px solid rgba(240,101,106,.35);font-size:14px}
 .err{color:#f6a4a7;font-size:13px;margin-top:10px;line-height:1.6}
 
 /* 上の帯（入口・キャラ選び・管理） */
@@ -43,7 +47,7 @@ h1{font-weight:800}
 .tag{display:inline-flex;align-items:center;gap:8px;font-size:13px;color:var(--sub);margin:0 0 14px 6px}
 .tag i{width:7px;height:7px;border-radius:50%;background:var(--ac)}
 .entry .card{padding:40px 44px;min-height:620px;display:flex;flex-direction:column}
-.entry h1{font-size:26px;letter-spacing:.04em;margin-bottom:10px}
+.entry h1{font-size:26px;letter-spacing:.04em;margin-bottom:10px;overflow-wrap:anywhere}
 .entry .lead{color:var(--sub);font-size:14.5px;line-height:1.8;margin-bottom:30px}
 .step{display:flex;align-items:center;gap:10px;font-size:13px;color:var(--sub);margin:26px 0 12px}
 .step .n{width:22px;height:22px;border-radius:50%;background:var(--ac);color:#0f1422;display:flex;align-items:center;justify-content:center}
@@ -52,13 +56,20 @@ h1{font-weight:800}
 .url .input{flex:1;min-width:0;font-size:14px;white-space:nowrap;padding:0 14px;color:#cfd6e6;gap:10px;overflow:hidden}
 .url .input span{overflow:hidden;text-overflow:ellipsis}
 .url .input svg{color:var(--sub);width:18px;height:18px}
+.url-lim{font-size:12.5px;color:var(--sub);line-height:1.7;margin:10px 4px 0}
 .copied{font-size:12.5px;color:var(--ac);margin:10px 0 0 4px;display:flex;align-items:center;gap:6px}
 .copied svg{width:15px;height:15px}
 .host{display:flex;align-items:center;gap:16px;padding:18px;border-radius:16px;background:var(--bg2);border:1px solid var(--line);margin-bottom:30px}
 .av{width:56px;height:56px;border-radius:50%;background:var(--surface2);display:flex;align-items:center;justify-content:center;color:var(--sub);border:1px solid var(--line)}
+.av,.ppl{flex:none}
+.host>div:nth-child(2){min-width:0;overflow-wrap:anywhere}
 .host .t1{font-size:13px;color:var(--sub)} .host .t2{font-size:17px;font-weight:700;margin-top:3px}
 .ppl{margin-left:auto;font-size:13px;color:var(--sub)}
 .hint{font-size:12.5px;color:var(--mute);text-align:center;margin-top:16px;line-height:1.7}
+
+/* 5 退室したあと */
+.lbtns{display:flex;gap:12px}
+.lbtns .btn.pri{flex:1}
 
 /* 2 キャラ選び */
 .prep{display:flex;gap:28px;padding:10px 32px 32px;max-width:1280px;margin:0 auto}
@@ -70,6 +81,7 @@ h1{font-weight:800}
 .ch:hover{border-color:rgba(134,168,255,.35)}
 .ch .pic{position:relative;overflow:hidden;border-radius:13px;aspect-ratio:16/9}
 .ch .pic img{position:absolute;inset:0;width:100%;height:100%;object-fit:cover}
+.ch .use{position:absolute;left:0;right:0;bottom:0;padding:1px 0;background:rgba(12,16,30,.86);color:#dfe6ff;font-size:12px;font-weight:700;line-height:1.4;text-align:center;white-space:nowrap}
 .ch .nm{font-size:15px;padding:11px 4px 3px;display:flex;align-items:center;justify-content:space-between;min-height:37px}
 .ch.sel{border-color:var(--ac);box-shadow:0 0 0 3px var(--acd),0 16px 36px rgba(0,0,0,.3);background:var(--surface2)}
 .ch.sel .nm{color:var(--ac);font-weight:700}
@@ -82,6 +94,8 @@ h1{font-weight:800}
 .who{display:flex;align-items:baseline;justify-content:space-between;margin:20px 2px 4px}
 .who b{font-size:24px;font-weight:800}
 .desc{font-size:13.5px;color:var(--sub);margin:0 2px 18px;line-height:1.7}
+.vbtns{display:flex;flex-wrap:wrap;gap:10px;margin-bottom:24px}
+.vbtns .btn{flex:1 1 0;padding:0 10px}
 .row{display:flex;align-items:center;gap:10px;font-size:13px;color:var(--sub);margin-bottom:10px}
 .row svg{width:18px;height:18px;color:var(--tx)}
 .row .r{margin-left:auto;color:var(--ac)}
@@ -92,6 +106,7 @@ h1{font-weight:800}
 .note{font-size:12px;color:var(--mute);line-height:1.7;margin:0 2px 16px}
 
 /* 3 会議 */
+html.meeting,body.meeting{overscroll-behavior:none}   /* 横に払っても、前のページへ戻らないように */
 body.meeting{background:#090c15;overflow:hidden}
 .meet{position:fixed;inset:0}
 .stagebox{position:absolute;left:0;top:0;right:0;bottom:104px;overflow:hidden}
@@ -127,8 +142,14 @@ body.meeting{background:#090c15;overflow:hidden}
 .recpill{display:inline-flex;align-items:center;gap:8px;height:32px;padding:0 14px;border-radius:16px;background:rgba(240,101,106,.12);border:1px solid rgba(240,101,106,.35);color:#f6b3b5;font-size:14px}
 .recpill i{width:9px;height:9px;border-radius:50%;background:var(--red);box-shadow:0 0 8px var(--red)}
 .recpill b{font-weight:700;color:#fff;font-family:Consolas,monospace}
+/* ほかの人が録画している知らせ（舞台の左下。録画に映らない） */
+#othersrec{max-width:min(480px,100%);background:rgba(48,16,22,.94);border-color:rgba(240,101,106,.55);color:#ffd9da}
+#othersrec i{flex:none}
+#othersrec span{min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .outright{position:absolute;right:32px;top:50%;transform:translateY(-50%);display:flex;align-items:center;gap:16px;font-size:14px;color:var(--sub)}
-.outright>span{display:flex;align-items:center;gap:6px}
+.oinfo{display:flex;align-items:center;gap:16px}
+.oinfo>span{display:flex;align-items:center;gap:6px}
+.oinfo b,.pp-c b{font-weight:500}
 .outright svg{width:18px;height:18px}
 .ctl{display:flex;flex-direction:column;align-items:center;gap:6px;width:104px}
 .ctl .b{width:52px;height:52px;border-radius:50%;background:var(--surface2);border:1px solid var(--line);display:flex;align-items:center;justify-content:center;color:var(--tx);transition:filter .15s}
@@ -142,15 +163,23 @@ body.meeting{background:#090c15;overflow:hidden}
 .ctl.recon .recdot{border-radius:4px;width:14px;height:14px}
 .ctl.recon span{color:#f4a0a3}
 #c-echo{touch-action:none;-webkit-user-select:none;user-select:none;-webkit-touch-callout:none}
+/* 「エコー」の使い方（ボタンのすぐ上。録画に映らない） */
+.echotip{position:absolute;z-index:21;padding:7px 12px;border-radius:10px;background:rgba(12,16,30,.94);border:1px solid rgba(134,168,255,.4);color:#dfe6ff;font-size:13px;font-weight:700;white-space:nowrap;pointer-events:none}
 .sep{width:1px;height:36px;background:var(--line);margin:0 6px 20px}
 
+/* つながっていない相手の知らせ（舞台の上。録画に映らない） */
+.linkpill{position:absolute;left:50%;top:12px;transform:translateX(-50%);z-index:15;width:max-content;max-width:calc(100% - 24px);padding:9px 18px;border-radius:18px;background:rgba(48,16,22,.94);border:1px solid rgba(240,101,106,.55);color:#ffd9da;font-size:14px;font-weight:700;line-height:1.5;text-align:center;pointer-events:none}
+
 /* 弾幕の欄（操作バーの上。録画に映らない） */
-.dm{position:absolute;left:50%;bottom:max(116px,calc(var(--kb,0px) + 8px));transform:translateX(-50%);z-index:20;width:min(520px,calc(100% - 32px));padding:14px;border-radius:18px;background:var(--surface);border:1px solid var(--line);box-shadow:0 20px 50px rgba(0,0,0,.4);display:flex;flex-direction:column;gap:10px}
+.dm{position:absolute;left:50%;bottom:max(116px,calc(var(--kb,0px) + 8px));transform:translateX(-50%);z-index:20;width:min(520px,calc(100% - 32px));padding:14px;border-radius:18px;background:var(--surface);border:1px solid var(--line);box-shadow:0 20px 50px rgba(0,0,0,.4);display:grid;grid-template-columns:minmax(0,1fr) auto;gap:10px}
+.dm>.dm-row:not(:first-child){grid-column:1/-1}
 .dm-row{display:flex;gap:8px}
 .dm .input{flex:1;min-width:0;height:48px}
 .dm .btn{height:48px;flex:none}
 .dm .btn[data-dt]{flex:1;height:44px;padding:0 6px}
-.dm-kinds{display:flex;padding:3px;border-radius:12px;background:var(--bg2);border:1px solid var(--line)}
+.dm-how{align-items:center}
+.dm-how>span{flex:none;font-size:13px;color:var(--sub);white-space:nowrap}
+.dm-kinds{flex:1;min-width:0;display:flex;padding:3px;border-radius:12px;background:var(--bg2);border:1px solid var(--line)}
 .dm-kinds button{flex:1;height:44px;border-radius:9px;font-size:14px;font-weight:700;color:#c6ccdb;white-space:nowrap}
 .dm-kinds button.on{background:var(--ac);color:#0f1422}
 
@@ -201,10 +230,12 @@ body:not(.meeting) .toast{bottom:32px}
 .bgm-list .btn svg{flex:none}
 .bgm-list .btn.on{border-color:var(--ac);color:var(--ac);background:var(--acd)}
 .se-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:10px}
+.se-load{font-size:14px;color:var(--sub);margin:-10px 2px 12px}
 .se-grid .btn{height:56px;padding:0 10px;font-size:15px}
 #se-vol{height:44px;margin:0}
 /* 音の設定 */
-.snd-sel{height:48px;font-size:14px;padding:0 12px;-webkit-appearance:auto;appearance:auto}
+.snd-sel{height:48px;font:inherit;font-size:14px;color:var(--tx);padding:0 12px;-webkit-appearance:auto;appearance:auto}
+.snd-sel option{background:var(--surface2);color:var(--tx)}
 .snd-meter{margin:12px 0 6px}
 .snd-l{margin-top:14px}
 .snd-r{height:44px;margin:0}
@@ -217,7 +248,10 @@ body:not(.meeting) .toast{bottom:32px}
 .bgm-loop{display:flex;align-items:center;justify-content:space-between;gap:12px;min-height:44px;margin:6px 0 18px;font-size:14px}
 .bgm-loop .sw{position:relative}
 .bgm-loop .sw::before{content:"";position:absolute;inset:-12px -6px}
-.bgmpill{position:absolute;left:clamp(16px,2vw,32px);bottom:calc(100% + 12px);max-width:min(480px,calc(100% - 200px));height:32px;line-height:30px;padding:0 14px;border-radius:16px;background:rgba(12,16,30,.86);border:1px solid rgba(134,168,255,.35);color:#dfe6ff;font-size:14px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;z-index:5}
+.pills{position:absolute;left:clamp(16px,2vw,32px);bottom:calc(100% + 12px);max-width:calc(100% - 200px);display:flex;flex-direction:column;align-items:flex-start;gap:8px;z-index:5;pointer-events:none}
+.snote{padding:14px 16px;border-radius:14px;background:var(--surface2);border:1px solid var(--line);font-size:14px;line-height:1.7;margin-bottom:24px}
+.snote b{display:block;margin-bottom:4px}
+.bgmpill{max-width:min(480px,100%);height:32px;line-height:30px;padding:0 14px;border-radius:16px;background:rgba(12,16,30,.86);border:1px solid rgba(134,168,255,.35);color:#dfe6ff;font-size:14px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 
 
 
@@ -271,6 +305,12 @@ input[type=range]:focus-visible{outline:2px solid var(--ac);outline-offset:2px;b
 .mg{margin-top:16px;width:360px;max-width:100%}
 .mg-n{font-size:12px;color:var(--mute);margin-top:4px;line-height:1.6}
 
+/* 幅の狭い PC の窓: エフェクトの欄を下の段に送る（つまみを動かせる長さにする） */
+@media (max-width:900px){
+  .ve-cols{flex-direction:column;gap:16px}
+  .ve-c1{width:auto}
+}
+
 /* キャラを替える（会議の中） */
 .swapgrid{display:grid;grid-template-columns:repeat(6,1fr);gap:12px;margin-bottom:22px}
 .swapgrid .ch{padding:6px;border-radius:14px}
@@ -278,15 +318,29 @@ input[type=range]:focus-visible{outline:2px solid var(--ac);outline-offset:2px;b
 .swapgrid .ch .nm{font-size:13px;padding:7px 2px 1px;min-height:28px}
 .swapgrid .ck{width:20px;height:20px}
 /* 窓が狭いとき: 操作バーの左右の字がボタン列に重ならないように隠す（録画中の表示はバーの上に出す） */
-@media (max-width:1960px){.bar{gap:8px}}
+@media (max-width:2140px){.bar{gap:2px}}
+/* ボタン1つの幅に名前が入らない幅では、名前を折り返す */
+@media (max-width:1280px){.bar{align-items:flex-start;padding-top:14px}.sep{margin-top:8px}.ctl span{line-height:1.25;white-space:normal;text-align:center;word-break:keep-all}}
+@media (max-width:1915px){.outnote{display:none}}
 @media (max-width:1880px){
   .outnote{display:none}
-  .outright>span:not(.recpill){display:none}
-  .outright{top:auto;bottom:calc(100% + 12px);transform:none}
+  /* 経過時間・人数・録画中の札は、バーの上の右端に出す（舞台のキャラを動かす時に、じゃまにならないように） */
+  .outright{top:auto;bottom:calc(100% + 12px);right:clamp(12px,2vw,32px);transform:none;gap:8px;z-index:5;pointer-events:none}
+  .oinfo{height:32px;padding:0 12px;gap:12px;border-radius:16px;background:rgba(12,16,30,.86);border:1px solid rgba(255,255,255,.14);font-size:13px;color:#dfe6ff}
+  .oinfo svg{width:16px;height:16px}
+  .pills{max-width:calc(100% - 370px)}
 }
 
 /* ===== 携帯（iPhone など）: PC の見た目は変えない。ここから下はすべて狭い幅か低い高さのときだけ ===== */
 .people{display:none}
+/* 今の字幕（舞台の下。携帯だけ） */
+.capbox{display:none}
+.cap-r{display:flex;gap:8px;font-size:15px;line-height:22px}
+.cap-r b{flex:none;max-width:6.5em;padding-left:7px;border-left:4px solid;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.cap-t{flex:1;min-width:0;max-height:44px;display:flex;flex-direction:column;justify-content:flex-end;overflow:hidden;overflow-wrap:anywhere}   /* 長い時は、終わりのほうを見せる */
+.capbox.two .cap-t{max-height:22px;flex-direction:row}
+.capbox.two .cap-t span{flex:none;margin-right:auto;white-space:nowrap}   /* 1行の時は、入る分だけ終わりのほうを見せる */
+.cap-none{font-size:13px;line-height:22px;color:var(--mute)}
 /* 舞台: 指で触れても、ページのスクロール・拡大・長押しの選択や吹き出しが起きないように（見た目は変わらない） */
 .stagebox{touch-action:none;-webkit-user-select:none;user-select:none;-webkit-touch-callout:none}
 .stagebox canvas{-webkit-user-drag:none}
@@ -322,6 +376,8 @@ input[type=range]:focus-visible{outline:2px solid var(--ac);outline-offset:2px;b
   .url .input svg{margin-top:2px}
   .url .input span{overflow:visible;word-break:break-all;line-height:1.5}
   .url .btn{width:100%}
+  .lbtns{flex-direction:column}
+  .lbtns .btn.pri{flex:none}
   /* キャラ選び */
   .prep{flex-direction:column;gap:16px;padding:4px max(16px,env(safe-area-inset-right)) calc(24px + env(safe-area-inset-bottom)) max(16px,env(safe-area-inset-left))}
   .prep .left{min-width:0}
@@ -345,7 +401,7 @@ input[type=range]:focus-visible{outline:2px solid var(--ac);outline-offset:2px;b
   .ve-cols{flex-direction:column;gap:16px}
   .ve-c1{width:auto}
   .eq-r{height:44px;min-width:88px;font-size:13px}
-  input[type=range]{height:36px}
+  input[type=range]{height:44px}
   input[type=range]::-webkit-slider-thumb{width:26px;height:26px;margin-top:-10px}
   .fx{flex-wrap:wrap;height:auto;padding:4px 0 6px;gap:0 12px}
   .fx .n{width:auto;flex:1}
@@ -363,7 +419,7 @@ input[type=range]:focus-visible{outline:2px solid var(--ac);outline-offset:2px;b
   .fxd{padding:0 0 8px}
   .fxd-r{flex-wrap:wrap;height:auto;gap:0 10px;padding:4px 0}
   .fxd-l{flex:1;width:auto}
-  .fxd-r input[type=range]{flex:1 1 100%;order:3;height:36px}
+  .fxd-r input[type=range]{flex:1 1 100%;order:3;height:44px}
   .fxd-r input[type=range]::-webkit-slider-thumb{width:24px;height:24px;margin-top:-10px}
   .swapgrid{grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}
   .swapgrid .ch.sel .ck{display:none}
@@ -383,23 +439,45 @@ input[type=range]:focus-visible{outline:2px solid var(--ac);outline-offset:2px;b
 @media (max-width:700px) and (orientation:portrait){
   .meet{display:flex;flex-direction:column;padding:env(safe-area-inset-top) env(safe-area-inset-right) 0 env(safe-area-inset-left)}
   .stagebox{position:relative;inset:auto;flex:none;width:100%;aspect-ratio:16/9}
+  .capbox{display:flex;flex-direction:column;justify-content:flex-end;flex:none;height:56px;padding:0 16px 6px;overflow:hidden;background:#0b0f1b;border-bottom:1px solid var(--line)}
   .people{display:block;flex:1;min-height:0;overflow:auto;padding:6px 16px 12px;font-size:14px}
   .pp-h{display:flex;align-items:center;justify-content:space-between;gap:8px;color:var(--sub);font-size:13px;padding:4px 0 8px}
-  .pp-ed{display:flex;gap:8px}
+  .oinfo{display:none}   /* 縦の携帯では、参加者の欄の頭に出す */
+  /* 録画中・画面共有・BGM の札は、操作バーのいちばん下の段に出す（参加者の欄のボタンに重ならないように） */
+  .pills{position:static;grid-column:2/-1;grid-row:3;max-width:none;min-width:0;align-self:center;flex-direction:row;flex-wrap:wrap;gap:4px}
+  .pills>*{height:26px;line-height:24px;padding:0 10px;font-size:12px;gap:6px}
+  .bar:not(:has(#c-share)) .pills{grid-column:1/-1;padding:0 10px}
+  .pills:not(:has(>:not([hidden]))){display:none}
+  .pp-c{display:flex;flex-direction:column;gap:2px;white-space:nowrap}
+  .pp-c>span{display:flex;align-items:center;gap:4px}
+  .pp-c svg{width:14px;height:14px}
+  .pp-ed{display:flex;flex-wrap:wrap;justify-content:flex-end;gap:8px}
   .pp-ed button{height:44px;padding:0 14px;border-radius:12px;background:var(--surface2);border:1px solid var(--line);font-size:13px;color:var(--tx)}
-  .pp-n{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:700}
-  .pp-n i{font-style:normal;font-weight:500;font-size:11.5px;color:var(--sub);margin-left:6px}
+  /* 名前は1段上に、長くても全部見せる。下の段に、大きさと並びのボタン */
+  .people .pp-r{flex-wrap:wrap;justify-content:space-between;gap:4px 10px}
+  .people .pc-seg{margin-left:0}
+  .pp-n{flex:1 1 100%;min-width:0;overflow-wrap:anywhere;line-height:1.4;font-weight:700}
+  .pp-n i{display:inline-block;font-style:normal;font-weight:500;font-size:11.5px;color:var(--sub);margin-left:6px}
   .pp-note{font-size:12px;color:var(--mute);padding-top:8px;line-height:1.6}
   /* 弾幕の欄は舞台のすぐ下（キーボードが出ても、舞台と打つ欄が見えるように） */
-  .dm{position:relative;left:auto;bottom:auto;transform:none;flex:none;width:auto;margin:8px 12px 4px;padding:10px;gap:8px}
+  .dm{position:relative;left:auto;bottom:auto;transform:none;flex:none;width:auto;margin:8px 12px 4px;padding:10px;gap:8px;grid-template-columns:minmax(0,1fr)}
+  #dm-fold{display:none}
   .bar{position:relative;inset:auto;flex:none;height:auto;display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:8px 4px;align-items:start;padding:10px 6px calc(8px + env(safe-area-inset-bottom))}
   .ctl{width:auto;min-width:0;gap:4px}
   .ctl .b{width:48px;height:48px}
   .ctl span{font-size:10px;line-height:1.25;letter-spacing:0;white-space:normal;text-align:center;word-break:keep-all}
+  #c-url{display:none}   /* 携帯の縦では、参加者の欄に出す */
   .ctl.leave{grid-column:5;grid-row:2}
   .ctl.leave .b{width:64px}
   .sep{display:none}
   .outright{right:16px}
+}
+
+/* 会議・縦向きで背の低い携帯: 字幕は1行にして、参加者の欄に高さを回す */
+@media (max-width:700px) and (max-height:620px) and (orientation:portrait){
+  .capbox{height:34px}
+  .cap-t{max-height:22px;flex-direction:row}
+  .cap-t span{flex:none;margin-right:auto;white-space:nowrap}
 }
 
 /* 会議・横向きの携帯: 操作バーを低くし、舞台に高さを回す */
@@ -407,6 +485,7 @@ input[type=range]:focus-visible{outline:2px solid var(--ac);outline-offset:2px;b
   .meet{display:flex;flex-direction:column;padding:0 env(safe-area-inset-right) 0 env(safe-area-inset-left)}
   .stagebox{position:relative;inset:auto;flex:1;min-height:0}
   .dm{bottom:max(84px,calc(var(--kb,0px) + 6px));width:min(600px,calc(100% - 24px));padding:8px;gap:6px}
+  .capbox:not(.off){display:block;position:absolute;left:50%;bottom:84px;transform:translateX(-50%);z-index:14;width:max-content;max-width:min(560px,calc(100% - 24px));padding:5px 14px;border-radius:14px;background:rgba(12,16,30,.88);pointer-events:none}
   .dm.kb>:not(:first-child){display:none}   /* キーボードが出ているあいだは、見える高さが低いので打つ欄だけ */
   .bar{position:relative;inset:auto;flex:none;height:auto;gap:2px;align-items:flex-start;padding:6px 4px calc(4px + env(safe-area-inset-bottom))}
   .ctl{width:auto;flex:1 1 0;min-width:0;gap:3px}
@@ -417,4 +496,28 @@ input[type=range]:focus-visible{outline:2px solid var(--ac);outline-offset:2px;b
   .outright{right:16px}
   .grid{grid-template-columns:repeat(6,minmax(0,1fr))}
   .stagepv{max-height:220px;aspect-ratio:auto;height:220px}
+}
+
+/* 弾幕の欄を小さくたたんだ形: 操作バーのすぐ上に1段。舞台はその分だけ上に縮めるので、キャラは隠れない（縦の携帯では、たたまない） */
+@media (min-width:701px), (orientation:landscape){
+  .dm.fold{bottom:max(109px,calc(var(--kb,0px) + 8px));width:min(720px,calc(100% - 24px));grid-template-columns:minmax(0,1fr) auto auto;padding:6px;gap:8px}
+  .dm.fold>.dm-row:nth-child(3){grid-column:auto}
+  .dm.fold>.dm-how{display:none}
+  .dm.fold #dm-fold{order:1}
+  .dm.fold .input,.dm.fold .btn{height:44px}
+  .dm.fold .btn{padding:0 12px;font-size:14px}
+  .dm.fold .btn[data-dt]{min-width:52px}
+  body.dm-s .stagebox{bottom:172px}
+  body.dm-s .pills{bottom:calc(100% + 80px)}
+  body.dm-s .toast{bottom:196px}
+}
+@media (min-width:701px) and (max-width:1880px), (max-width:700px) and (orientation:landscape){
+  body.dm-s .outright{bottom:calc(100% + 80px)}
+}
+@media (max-height:500px) and (orientation:landscape){
+  .dm.fold{bottom:max(85px,calc(var(--kb,0px) + 6px));padding:5px;gap:6px}
+  body.dm-s .stagebox{bottom:auto;margin-bottom:64px}
+  body.dm-s .pills,body.dm-s .outright{bottom:calc(100% + 72px)}
+  body.dm-s .capbox:not(.off){top:8px;bottom:auto}   /* 舞台が低くなるので、字幕は顔に重ならない上のほうへ */
+  body.dm-s .toast{bottom:auto}
 }

@@ -5,11 +5,12 @@ import './avatar-render.js';
 export const E = globalThis.VoiceChangerEngine;
 export const A = globalThis.VoiceChangerAvatar;
 
+// bg: その人の色（名札・字幕・弾幕）。6人が互いに見分けられて、暗い舞台の上で読める色にする
 export const CHARS = [
-  { id: 'sennin', name: '仙人', bg: '#CFBDF7' },
+  { id: 'sennin', name: '仙人', bg: '#C77DFF' },
   { id: 'hyokkori', name: 'ひょっこり', bg: '#B61A01' },
-  { id: 'exotic', name: 'エキゾチック', bg: '#C5C5C5' },
-  { id: 'interi', name: 'インテリ', bg: '#D7D7D7' },
+  { id: 'exotic', name: 'エキゾチック', bg: '#FFDD3D' },
+  { id: 'interi', name: 'インテリ', bg: '#8FE3FF' },
   { id: 'okan', name: 'オカン', bg: '#4EBF7F' },
   { id: 'gaki', name: 'ガキ', bg: '#8D8D8D' }
 ];
@@ -47,7 +48,7 @@ export function cleanDefaults(v) {
   return out;
 }
 
-// キャラの絵（背景を抜いた版）を読み込む。読み込みは1回だけ
+// キャラの絵（背景を抜いた版）を読み込む。読み込みは1回だけ（読めない部品があった時は、次に呼ばれた時に読み直す）
 const artCache = new Map();
 export function loadArt(id) {
   if (!artCache.has(id)) {
@@ -55,7 +56,7 @@ export function loadArt(id) {
       base: 'base.png', mouthOpen: 'mouth_open.png',
       mouthHalf: id === 'sennin' || id === 'gaki' ? 'mouth_half.png' : null,
       eyesClosed: id === 'okan' ? null : 'eyes_closed.png'
-    }).catch((e) => { artCache.delete(id); throw e; }));
+    }).then((art) => { if (art.missing) artCache.delete(id); return art; }, (e) => { artCache.delete(id); throw e; }));
   }
   return artCache.get(id);
 }
@@ -122,6 +123,9 @@ export function download(blob, filename) {
 // opts.detail = true のときだけ、各エフェクトに「詳しく」を出す（管理画面）。会議では出さないが、詳しい値はそのまま残る
 export function voiceEditor(root, voice, onChange, opts = {}) {
   let v = cleanVoice(voice);
+  // 「強さ」を動かした時に、決めてある詳しい値をどこから動かすかの元（開いた時か、詳しい値を動かした時の値）。
+  // いつも元から計算するので、強さを戻せば詳しい値も戻る
+  let from = JSON.parse(JSON.stringify(v.fx));
   const detail = !!opts.detail;
   const dec = (step) => (step >= 1 ? 0 : step >= 0.1 ? 1 : 2);
   const fmt = (x, d) => `${Number(x.toFixed(dec(d.step)))}${d.unit ? ` ${d.unit}` : ''}`;
@@ -129,6 +133,17 @@ export function voiceEditor(root, voice, onChange, opts = {}) {
   const dval = (e, d) => (d.k === 'amt' ? e.amt : typeof e[d.k] === 'number' ? e[d.k] : d.def(e.amt / 100));
   const pct = (x, lo, hi) => ((x - lo) / (hi - lo)) * 100;
   const sgn = (x) => (x > 0 ? `+${x}` : `${x}`);
+  // 強さを amt にする。決めてある詳しい値は、初めの式で強さが変わる割合だけ動かす
+  function setAmt(key, amt) {
+    const e = v.fx[key], o = from[key];
+    e.amt = amt;
+    E.FX_DETAIL[key].forEach((d) => {
+      if (d.k === 'amt' || typeof o[d.k] !== 'number') return;
+      const a = d.def(o.amt / 100), b = d.def(amt / 100);
+      const x = amt === o.amt || a === b ? o[d.k] : a ? o[d.k] * b / a : o[d.k] + b - a;
+      e[d.k] = Math.min(d.max, Math.max(d.min, Math.round(x / d.step) * d.step));
+    });
+  }
   root.innerHTML = `
     <div class="ve-cols">
       <div class="ve-c1"><div class="box">
@@ -199,11 +214,12 @@ export function voiceEditor(root, voice, onChange, opts = {}) {
     if (t.dataset.k) v[t.dataset.k] = Number(t.value);
     if (t.dataset.eq != null) v.eq[Number(t.dataset.eq)] = Number(t.value);
     if (t.dataset.dk) {
-      const e = v.fx[t.closest('[data-fxd]').dataset.fxd];
-      if (t.dataset.dk === 'amt') e.amt = Number(t.value); else e[t.dataset.dk] = Number(t.value);
+      const k = t.closest('[data-fxd]').dataset.fxd;
+      if (t.dataset.dk === 'amt') setAmt(k, Number(t.value));
+      else { v.fx[k][t.dataset.dk] = Number(t.value); from[k] = Object.assign({}, v.fx[k]); }
     }
     const row = t.closest('[data-fx]');
-    if (row && t.tagName === 'INPUT') v.fx[row.dataset.fx].amt = Number(t.value);
+    if (row && t.tagName === 'INPUT') setAmt(row.dataset.fx, Number(t.value));
     paint();
     onChange(cleanVoice(v));
   });
@@ -231,7 +247,7 @@ export function voiceEditor(root, voice, onChange, opts = {}) {
   });
   paint();
   return {
-    set(nv) { v = cleanVoice(nv); paint(); },
+    set(nv) { v = cleanVoice(nv); from = JSON.parse(JSON.stringify(v.fx)); paint(); },
     get() { return cleanVoice(v); }
   };
 }

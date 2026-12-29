@@ -119,6 +119,8 @@ export async function createLocalDb() {
 
   return {
     mode: 'local',
+    // サーバの時計の代わり: ページを開いた時からの経過で数えた今（ミリ秒）
+    async now() { return Math.round(performance.timeOrigin + performance.now()); },
     async get(path) {
       const parts = split(path);
       if (parts[0] === 'adminSecret' || (parts[0] === 'defaults' && parts[1] !== 'v')) throw denied();

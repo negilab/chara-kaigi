@@ -1,7 +1,8 @@
 // 管理画面: 6人それぞれの声の初期値を決めて保存する。
 // 合言葉はデータベースの /adminSecret にあり、だれも読めない。保存のときに合言葉を添え、合っていれば書き込める（firebase-rules.json）。
-import { E, CHARS, charOf, cleanDefaults, cleanVoice, icon, esc, $, $$, voiceEditor } from './common.js';
+import { E, CHARS, charOf, builtinDefaults, cleanDefaults, cleanVoice, icon, esc, $, $$, voiceEditor } from './common.js';
 import { getDb, isLocalMode } from './db.js';
+import { micConstraints } from './audio.js';
 
 const app = $('#app');
 let db = null, key = '', saved = null, work = null, sel = 'sennin', editor = null;
@@ -11,6 +12,8 @@ const REC_MAX = 10;   // 秒
 let rec = null;       // 録音中 { ctx, stream, node, chunks, len, t0, timer }
 let recBuf = null;    // 録った地声（AudioBuffer）
 let play = null;      // 再生中 { ctx, engine, src, echo }
+// マイクや音の準備をしている最中の印。済むまで、次の押しを受け付けない。画面を閉じたら null に戻し、あとから届いたマイクはすぐ切る
+let ready = null;
 let echoPlay = false; // 再生に「エコー」ボタンの響きをかける
 // 再生をくり返す（この端末に覚える）
 let loopPlay = (() => { try { return localStorage.getItem('ck-admin-loop') === '1'; } catch (e) { return false; } })();
@@ -21,16 +24,24 @@ function top(right = '') {
 }
 
 let toastTimer = 0;
-function toast(msg) {
+function toast(msg, ms = 3000) {
   let t = $('#toast');
   if (!t) { t = document.createElement('div'); t.id = 'toast'; t.className = 'toast'; document.body.appendChild(t); }
   t.innerHTML = `${icon('info')}<span>${esc(msg)}</span>`;
   t.style.opacity = '1';
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => { t.style.opacity = '0'; }, 3000);
+  toastTimer = setTimeout(() => { t.style.opacity = '0'; }, ms);
+}
+
+// fn(on): 準備の仕事。on() が false なら、待つ間に画面を閉じている
+async function prepare(fn) {
+  if (ready) return;
+  const mine = ready = {};
+  try { await fn(() => ready === mine); } finally { if (ready === mine) ready = null; }
 }
 
 function showLogin(err) {
+  ready = null;
   stopListen();
   stopRec(true);
   stopPlay();
@@ -45,16 +56,28 @@ function showLogin(err) {
     <div class="err" id="err" ${err ? '' : 'hidden'}>${esc(err || '')}</div>
     <button class="btn pri full" type="submit" id="b-open">開く</button>
     ${isLocalMode() ? '<div class="note">試験モードの合言葉は「test」です。</div>' : ''}
+    <a class="lg-in" href="./">会議をはじめる画面へ</a>
   </form>`;
   $('#pw').focus();
   $('#f').addEventListener('submit', async (ev) => {
     ev.preventDefault();
     const pw = $('#pw').value;
-    if (!pw) return;
+    if (!pw) {
+      $('#err').textContent = '合言葉を入れてください';
+      $('#err').hidden = false;
+      $('#pw').focus();
+      return;
+    }
     $('#b-open').disabled = true;
     try {
       db = db || await getDb();
-      const v = await db.get('defaults/v').catch(() => null);
+      let v;
+      // 今の声を読めなかった時は、何も書かない（初めから入っている声で、保存した声を消さないように）
+      try { v = await db.get('defaults/v'); } catch (e) {
+        console.warn(e);
+        showLogin('今の声を読み込めないため、開けませんでした。保存した声はそのままです。通信の具合を確かめて、もう一度押してください。');
+        return;
+      }
       const cur = cleanDefaults(v);
       // 今の値をそのまま書き直して、合言葉が合っているかを確かめる
       await db.set('defaults', { v: cur, key: pw });
@@ -70,7 +93,13 @@ function showLogin(err) {
   });
 }
 
-function changed(id) { return JSON.stringify(work[id]) !== JSON.stringify(saved[id]); }
+const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+function changed(id) { return !same(work[id], saved[id]); }
+// 知らせに出す名前: 「仙人・ガキの声とエコーボタンの響き」
+function partNames(ids) {
+  const cs = ids.filter((id) => id !== '_echoButton').map((id) => charOf(id).name).join('・');
+  return [cs && `${cs}の声`, ids.includes('_echoButton') && 'エコーボタンの響き'].filter(Boolean).join('と');
+}
 
 function showMain() {
   app.innerHTML = top('<button type="button" class="btn ghost closeb" id="b-close">管理画面を閉じる</button>') + `
@@ -88,11 +117,11 @@ function showMain() {
           <div class="ebx-t"><button type="button" class="sw" id="b-echoplay" role="switch" aria-checked="false" aria-label="再生にエコーをかける"></button><span>「再生」にエコーをかける</span></div>
         </div></div>
       <div class="foot"><div class="note">${icon('info')}保存すると、次の会議から全員の初めの声になります</div>
-        <button type="button" class="btn" id="b-rec">${icon('mic')}録音</button>
+        <div class="foot-t"><button type="button" class="btn" id="b-rec">${icon('mic')}録音</button>
         <button type="button" class="btn" id="b-play" ${recBuf ? '' : 'disabled'}>${icon('play')}再生</button>
-        <span class="lp"><button type="button" class="sw" id="b-loop" role="switch" aria-checked="false" aria-label="くり返す"></button><span>くり返す</span></span>
-        <button type="button" class="btn" id="b-listen">${icon('play')}試しに聞く</button>
-        <button type="button" class="btn pri" id="b-save" style="width:140px">保存</button></div>
+        <span class="lp"><button type="button" class="sw" id="b-loop" role="switch" aria-checked="false" aria-label="くり返す"></button><span>くり返す</span></span></div>
+        <div class="foot-go"><button type="button" class="btn" id="b-listen">${icon('play')}試しに聞く</button>
+        <button type="button" class="btn pri" id="b-save" style="width:140px">保存</button></div></div>
     </div>
   </div>`;
   editor = voiceEditor($('#ve'), work[sel], (v) => {
@@ -101,6 +130,15 @@ function showMain() {
     if (play) play.engine.apply(v);
     paintList();
   }, { detail: true });
+  // このキャラの声を、アプリに初めから入っている声に戻す（保存するまでは、この画面だけ）
+  $('#ve').addEventListener('click', (ev) => {
+    if (!ev.target.closest('#b-first')) return;
+    const v = cleanVoice(builtinDefaults()[sel]), moved = !same(cleanVoice(work[sel]), v);
+    work[sel] = v;
+    select(sel);
+    const name = `${charOf(sel).name}の声`;
+    toast(!moved ? `${name}は、初めの声のままです` : `${name}を、初めの声に戻しました${changed(sel) ? '。保存すると、次の会議から全員の声になります' : ''}`, 5000);
+  });
   $('#list').addEventListener('click', (ev) => {
     const b = ev.target.closest('[data-ch]');
     if (!b) return;
@@ -111,9 +149,9 @@ function showMain() {
     showLogin();
   });
   $('#b-save').addEventListener('click', save);
-  $('#b-listen').addEventListener('click', () => (engine ? stopListen() : startListen()));
-  $('#b-rec').addEventListener('click', () => (rec ? stopRec() : startRec()));
-  $('#b-play').addEventListener('click', () => (play ? stopPlay() : startPlay()));
+  $('#b-listen').addEventListener('click', () => (engine ? stopListen() : prepare(startListen)));
+  $('#b-rec').addEventListener('click', () => (rec ? stopRec() : prepare(startRec)));
+  $('#b-play').addEventListener('click', () => (play ? stopPlay() : prepare(startPlay)));
   $('#b-loop').addEventListener('click', () => {
     loopPlay = !loopPlay;
     try { localStorage.setItem('ck-admin-loop', loopPlay ? '1' : '0'); } catch (e) { /* なし */ }
@@ -156,7 +194,7 @@ function select(id) {
   const c = charOf(id);
   editor.set(work[id]);
   const top = $('.ve-top') || (() => { const d = document.createElement('div'); d.className = 've-top'; $('.ve-c1').prepend(d); return d; })();
-  top.innerHTML = `<div class="stagepv"><img src="characters/${id}/base.png" alt="${esc(c.name)}"></div><div class="nm">${esc(c.name)}</div>`;
+  top.innerHTML = `<div class="stagepv"><img src="characters/${id}/base.png" alt="${esc(c.name)}"></div><div class="nm">${esc(c.name)}<button type="button" class="btn" id="b-first" title="アプリに初めから入っている声に戻します">初めの声に戻す</button></div>`;
   if (engine) engine.apply(work[id]);
   if (play) play.engine.apply(work[id]);
   paintList();
@@ -173,12 +211,22 @@ async function save() {
   const btn = $('#b-save');
   btn.disabled = true;
   try {
-    const v = cleanDefaults(work);
-    await db.set('defaults', { v, key });
+    // この画面で変えた所だけを、今の保存に重ねる（ほかの画面で保存した声を、古い声で上書きしないように）
+    const v = cleanDefaults(await db.get('defaults/v'));
+    const mine = cleanDefaults(work);
+    const ids = Object.keys(mine).filter((id) => !same(mine[id], saved[id]));
+    const clash = ids.filter((id) => !same(v[id], saved[id]) && !same(v[id], mine[id]));
+    if (clash.length && !confirm(`${partNames(clash)}は、この画面を開いたあとに、ほかの画面で保存されています。この画面の内容で上書きしますか？`)) {
+      toast('保存していません。ほかの画面で保存した声は、管理画面を閉じて開き直すと出ます', 6000);
+      return;
+    }
+    ids.forEach((id) => { v[id] = mine[id]; });
+    if (ids.length) await db.set('defaults', { v, key });
     saved = JSON.parse(JSON.stringify(v));
-    work = JSON.parse(JSON.stringify(v));
-    paintList();
-    toast('保存しました。次の会議から、この声が初めの声になります');
+    Object.keys(v).forEach((id) => { if (same(cleanDefaults(work)[id], mine[id])) work[id] = JSON.parse(JSON.stringify(v[id])); });   // 保存を待つ間に動かした分は残す
+    select(sel);
+    paintEcho();
+    toast(ids.length ? `${partNames(ids)}を保存しました。次の会議から、この声が初めの声になります` : '変えた所はありません', 5000);
   } catch (e) {
     console.warn(e);
     toast('保存できませんでした。合言葉が変わった場合は、管理画面を閉じて開き直してください');
@@ -187,15 +235,18 @@ async function save() {
   }
 }
 
-async function startListen() {
+async function startListen(on) {
   stopRec();
   stopPlay();
+  let stream;
   try {
-    mic = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } });
+    stream = await navigator.mediaDevices.getUserMedia({ audio: micConstraints(false) });
   } catch (e) {
-    toast('マイクを使えません。このページにマイクを許可してください');
+    if (on()) toast('マイクを使えません。このページにマイクを許可してください');
     return;
   }
+  if (!on()) { stream.getTracks().forEach((t) => t.stop()); return; }
+  mic = stream;
   ac = new AudioContext();
   engine = E.create(ac);
   ac.createMediaStreamSource(mic).connect(engine.input);
@@ -213,21 +264,22 @@ function stopListen() {
 }
 
 // ---- 録音 → 再生 ----
-async function startRec() {
+async function startRec(on) {
   stopListen();
   stopPlay();
   // 音の場は押した直後に作る（iPhone は、押したときに作らないと音が出ないことがある）
   const ctx = new AudioContext();
   let stream;
   try {
-    // 会議と同じ条件でマイクを開く（audio.js と同じ）
-    stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
+    // 会議の初めの状態（雑音を抑えない）と同じ条件でマイクを開く
+    stream = await navigator.mediaDevices.getUserMedia({ audio: micConstraints(false) });
   } catch (e) {
     ctx.close().catch(() => {});
-    toast('マイクを使えません。このページにマイクを許可してください');
+    if (on()) toast('マイクを使えません。このページにマイクを許可してください');
     return;
   }
   try { await ctx.resume(); } catch (e) { /* なし */ }
+  if (!on()) { stream.getTracks().forEach((t) => t.stop()); ctx.close().catch(() => {}); return; }
   const srcNode = ctx.createMediaStreamSource(stream);
   const node = ctx.createScriptProcessor(4096, 1, 1);
   const mute = ctx.createGain();
@@ -286,13 +338,14 @@ function stopRec(discard) {
   r.ctx.close().catch(() => {});
   paintRec();
 }
-async function startPlay() {
+async function startPlay(on) {
   if (!recBuf) return;
   stopListen();
   stopRec();
   stopPlay();
   const ctx = new AudioContext();
   try { await ctx.resume(); } catch (e) { /* なし */ }
+  if (!on()) { ctx.close().catch(() => {}); return; }
   const eng = E.create(ctx);
   eng.apply(cleanVoice(work[sel]));
   eng.output.connect(ctx.destination);
@@ -324,4 +377,12 @@ function stopPlay() {
   paintRec();
 }
 
+// 保存していない変更がある時は、読み込み直す・閉じる前に、ブラウザの確認を出す
+window.addEventListener('beforeunload', (ev) => {
+  if (!key || !work || !Object.keys(work).some(changed)) return;
+  ev.preventDefault();
+  ev.returnValue = '';
+});
+
+window.__ckStarted = true;   // ここまで来れば部品は読めている（admin.html の知らせを止める）
 showLogin();
